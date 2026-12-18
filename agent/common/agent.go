@@ -28,6 +28,9 @@ type AgentDoArgs struct {
 	ContextUID ContextUID
 	// SpecialRequirements are appended to the run's system prompt and apply to all model calls in that run, including final-answer generation.
 	SpecialRequirements []string
+	// AdditionalInformation provides descriptive background for this run, not instructions.
+	// SpecialRequirements take precedence over this text.
+	AdditionalInformation string
 	// Compress decides whether to compress the steps when context exceeds the limit
 	Compress bool
 	// CompressionOptions configures context compression for this run.

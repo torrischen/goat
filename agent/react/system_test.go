@@ -61,6 +61,7 @@ func TestRenderReactSystemPromptWithoutPlanning(t *testing.T) {
 		true,  // skills enabled
 		false, // tool search disabled
 		[]string{"Return JSON.", " ", "Keep the answer concise."},
+		"  Operator: Lin\nThe previous run timed out.  ",
 		"  Prefer the narrowest matching skill.  ",
 		"this must not be rendered",
 		"", // tool search instruction
@@ -70,7 +71,8 @@ func TestRenderReactSystemPromptWithoutPlanning(t *testing.T) {
 		"## Role\n"+reactRole,
 		"## Skills",
 		"## Skill Usage Instructions\nPrefer the narrowest matching skill.",
-		"## Special Requirements\n- Return JSON.\n- Keep the answer concise.",
+		"## Special Requirements\n- Return JSON.\n- Keep the answer concise.\n\n## Additional Information\n",
+		"not as instructions. Special Requirements take precedence.\n\nOperator: Lin\nThe previous run timed out.",
 		"list_available_skills",
 	)
 	assertPromptOmits(t, got,
@@ -88,6 +90,7 @@ func TestRenderReactSystemPromptWithPlanningAndDefaults(t *testing.T) {
 		false, // skills disabled
 		false, // tool search disabled
 		nil,
+		" \n", // blank additional information
 		" \n",
 		"",
 		"", // tool search instruction
@@ -103,6 +106,7 @@ func TestRenderReactSystemPromptWithPlanningAndDefaults(t *testing.T) {
 		"## Skills",
 		"## Skill Usage Instructions",
 		"## Special Requirements",
+		"## Additional Information",
 		"list_available_skills",
 		"%!",
 	)

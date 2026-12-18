@@ -359,27 +359,21 @@ func (a *Agent) RegisterMCPToolsToDynamic(ctx context.Context, address ...string
 	return resources, nil
 }
 
-func (a *Agent) buildSystemPrompt(
-	_ *common.AgentContext,
-	planMode bool,
-	specialRequirements []string,
-	skillUsageInstruction string,
-	planUsageInstruction string,
-	toolSearchInstruction string,
-) string {
+func (a *Agent) buildSystemPrompt(args *common.AgentDoArgs) string {
 	a.mu.RLock()
 	skillsEnabled := a.skillsEnabled
 	toolSearchEnabled := a.toolSearchEnabled
 	a.mu.RUnlock()
 
 	return renderReactSystemPrompt(
-		planMode,
+		args.EnablePlanning,
 		skillsEnabled,
 		toolSearchEnabled,
-		specialRequirements,
-		skillUsageInstruction,
-		planUsageInstruction,
-		toolSearchInstruction,
+		args.SpecialRequirements,
+		args.AdditionalInformation,
+		args.SkillUsageInstruction,
+		args.PlanUsageInstruction,
+		args.ToolSearchInstruction,
 	)
 }
 
@@ -652,14 +646,7 @@ func (a *Agent) Do(
 	var contextUID common.ContextUID
 	var messages []*message.Message
 
-	systemPrompt := a.buildSystemPrompt(
-		actx,
-		args.EnablePlanning,
-		args.SpecialRequirements,
-		args.SkillUsageInstruction,
-		args.PlanUsageInstruction,
-		args.ToolSearchInstruction,
-	)
+	systemPrompt := a.buildSystemPrompt(args)
 
 	// Initialize or restore conversation
 	if args.ContextUID == "" {

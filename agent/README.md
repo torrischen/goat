@@ -252,6 +252,7 @@ The main fields in `common.AgentDoArgs` are:
 | `ContextUID` | Creates a conversation when empty; continues an existing conversation when set. |
 | `MaxStep` | Maximum execution rounds. Values at or below zero default to `8`. A batch of tool calls counts as one step. |
 | `SpecialRequirements` | Requirements appended to the current run's system prompt and applied to all model calls, including final-answer generation. |
+| `AdditionalInformation` | Optional free-form background for the current run, such as the operator's identity or a recap of prior actions. ReAct includes it in the system prompt as context, not instructions. `SpecialRequirements` take precedence. |
 | `Compress` | Whether to compress context as it approaches the model limit. |
 | `CompressionOptions` | Compression strategy and number of recent messages to retain. |
 | `ContextMeta` | Concurrency-safe metadata injected into the run's `AgentContext`. |
