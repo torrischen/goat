@@ -61,16 +61,24 @@ type Config struct {
 
 // Agent configures the generated agent loop.
 type Agent struct {
-	Name                string      `yaml:"name"`
-	Type                AgentType   `yaml:"type,omitempty"`
-	ModelMaxTokensK     int         `yaml:"model_max_tokens_k,omitempty"`
-	MaxSteps            int         `yaml:"max_steps,omitempty"`
-	EnablePlanning      bool        `yaml:"enable_planning,omitempty"`
-	ParallelTools       int         `yaml:"parallel_tools,omitempty"`
-	Compress            bool        `yaml:"compress,omitempty"`
-	SkillsDir           string      `yaml:"skills_dir,omitempty"`
-	SpecialRequirements []string    `yaml:"special_requirements,omitempty"`
-	Plan                *PlanConfig `yaml:"plan,omitempty"`
+	Name                string           `yaml:"name"`
+	Type                AgentType        `yaml:"type,omitempty"`
+	ModelMaxTokensK     int              `yaml:"model_max_tokens_k,omitempty"`
+	MaxSteps            int              `yaml:"max_steps,omitempty"`
+	EnablePlanning      bool             `yaml:"enable_planning,omitempty"`
+	ToolSearch          ToolSearchConfig `yaml:"tool_search,omitempty"`
+	ParallelTools       int              `yaml:"parallel_tools,omitempty"`
+	Compress            bool             `yaml:"compress,omitempty"`
+	SkillsDir           string           `yaml:"skills_dir,omitempty"`
+	SpecialRequirements []string         `yaml:"special_requirements,omitempty"`
+	Plan                *PlanConfig      `yaml:"plan,omitempty"`
+}
+
+// ToolSearchConfig controls discovery for external tools.
+type ToolSearchConfig struct {
+	Enabled       bool     `yaml:"enabled,omitempty"`
+	Limit         int      `yaml:"limit,omitempty"`
+	AlwaysVisible []string `yaml:"always_visible,omitempty"`
 }
 
 // PlanConfig configures plan creation and execution for a plan-and-execute agent.
@@ -357,6 +365,9 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("unsupported tools[%d].provider %q", i, tool.Provider)
 		}
+	}
+	if c.Agent.ToolSearch.Limit < 0 {
+		return fmt.Errorf("agent.tool_search.limit must be non-negative")
 	}
 	if c.Agent.ParallelTools < 0 {
 		return fmt.Errorf("agent.parallel_tools cannot be negative")

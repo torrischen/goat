@@ -1,41 +1,33 @@
 package react
 
 import (
+	"maps"
+
 	"github.com/torrischen/goat/agent/common"
-	"github.com/torrischen/goat/agent/tools"
 	"github.com/torrischen/goat/llm"
 
 	"github.com/bytedance/sonic"
 	"github.com/torrischen/goat/util/logging"
 )
 
-// buildToolsForCall builds the tool list for the current call.
-// Only stable tools are exposed to the LLM. Dynamic tools are queried at execution time.
-func (a *Agent) buildToolsForCall(planMode bool) []llm.ToolDef {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-
-	stableTools := a.stableTools.List()
-
-	if len(stableTools) == 0 {
-		return nil
+// modelOptions binds the current run's visible schemas after the previous tool batch finishes.
+func (r *reactRun) modelOptions() []llm.Option {
+	// The run snapshot is append-only, so a new schema is needed only after discovery.
+	count := r.visibleTools.Count()
+	if count == 0 {
+		return r.callOpts
 	}
-
-	toolDefs := make([]llm.ToolDef, 0, len(stableTools))
-	for _, tool := range stableTools {
-		if !planMode &&
-			(tool.Name() == tools.InternalToolGeneratePlan || tool.Name() == tools.InternalToolUpdatePlan) {
-			continue
+	if count != len(r.toolDefs) {
+		r.toolDefs = make([]llm.ToolDef, 0, count)
+		for _, tool := range r.visibleTools.List() {
+			r.toolDefs = append(r.toolDefs, llm.ToolDef{
+				Name:        tool.Name(),
+				Description: tool.Description(),
+				Parameters:  r.agent.extractToolParameters(tool),
+			})
 		}
-
-		toolDefs = append(toolDefs, llm.ToolDef{
-			Name:        tool.Name(),
-			Description: tool.Description(),
-			Parameters:  a.extractToolParameters(tool),
-		})
 	}
-
-	return toolDefs
+	return append(r.callOpts, llm.WithTools(r.toolDefs))
 }
 
 // extractToolParameters extracts parameters from a tool in JSON schema format
@@ -49,7 +41,7 @@ func (a *Agent) extractToolParameters(tool common.Tool) map[string]any {
 
 	// Prefer the structured parameters directly.
 	if params := tool.Parameters(); params != nil {
-		cast := map[string]any(params)
+		cast := maps.Clone(map[string]any(params))
 		// Ensure object type schemas always have properties field (required by OpenAI/Anthropic APIs)
 		if schemaType, ok := cast["type"].(string); ok && schemaType == "object" {
 			if _, hasProps := cast["properties"]; !hasProps {

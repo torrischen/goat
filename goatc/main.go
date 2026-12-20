@@ -204,6 +204,11 @@ agent:
   max_steps: 8
   # Enable built-in planning tools for a ReAct agent.
   enable_planning: false
+  # Optional per-run discovery for MCP and plugin tools. Builtins remain visible.
+  # tool_search:
+  #   enabled: true
+  #   limit: 10
+  #   always_visible: []
   # Plan-and-execute settings (uncomment together with type: plan_execute).
   # plan:
   #   max_steps: 8

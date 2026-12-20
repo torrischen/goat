@@ -68,6 +68,16 @@ func newAgent(ctx context.Context, client llm.Client, cfg *config.Config) (commo
 		executor.EnableSkills()
 	}
 
+	if search := cfg.Agent.ToolSearch; search.Enabled {
+		opts := []react.ToolSearchOption{react.WithAlwaysVisibleTools(search.AlwaysVisible...)}
+		if search.Limit > 0 {
+			opts = append(opts, react.WithToolSearchLimit(search.Limit))
+		}
+		if err := executor.EnableToolSearch(opts...); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// Only React agent is supported now
 	return executor, executor, nil
 }

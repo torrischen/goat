@@ -171,19 +171,18 @@ const reactToolSearchGuidance = `How to Use Dynamic Tool Search:
    - Example: search_tools(query="image processing")
    - Example: search_tools(query="database operations", limit=5)
 
-2. **Tool information becomes available in context**: The search results provide detailed information about each tool (name, description, parameters) which is now visible in your conversation context
+2. **Wait for the search results**: Matching tools and their parameter schemas become available on the next model call. Do not request a new tool in the same batch as its search.
 
 3. **Call the tools directly by name**: After search_tools returns, you can call any of the discovered tools by their names, just like your standard built-in tools
 
 Key points:
 - Search when you need capabilities not available in your current tool set
-- The search results show tool names, descriptions, and detailed parameter information
-- Tool information remains available in your context for the rest of the conversation
-- Tools are retrieved from the registry on-demand when you call them
+- Search returns tool names and descriptions; use the provided schemas for arguments
+- Discovered tools stay available for this run only. Search again if a tool from earlier history is missing.
 - Call discovered tools directly by name, treating them as first-class tools
 - Use descriptive search queries to find the most relevant tools (e.g., "web scraping", "file compression", "data visualization")
 
-**Important**: After using search_tools, you can immediately call the discovered tools by their names. The tools will be dynamically retrieved from the registry when invoked.`
+**Important**: Only call tools currently available to you.`
 
 func renderReactSystemPrompt(
 	planMode bool,

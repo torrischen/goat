@@ -3,112 +3,120 @@ package common
 import (
 	"context"
 	"maps"
+	"slices"
 	"sync"
 )
 
-// StableToolSet manages stable tools that are always available to the agent.
-// These tools are exposed to the LLM and do not change during execution.
-type StableToolSet struct {
-	mu    sync.RWMutex
-	tools map[string]Tool
+// ToolDocument contains searchable metadata, never executable tool instances.
+type ToolDocument struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  ToolParameters `json:"parameters"`
 }
 
-func (s *StableToolSet) Clone() *StableToolSet {
+// ToolMatch identifies a registered tool. Result order determines rank; Score is optional.
+type ToolMatch struct {
+	Name  string  `json:"name"`
+	Score float64 `json:"score"`
+}
+
+// ToolSearcher indexes metadata and returns ranked tool names. For custom
+// searchers the caller manages Upsert and Remove; the agent only calls Search.
+type ToolSearcher interface {
+	Upsert(ctx context.Context, docs ...ToolDocument) error
+	Remove(ctx context.Context, names ...string) error
+	Search(ctx context.Context, query string, limit int) ([]ToolMatch, error)
+}
+
+type ToolVisibility uint8
+
+const (
+	ToolVisibilityDefault ToolVisibility = iota
+	ToolVisibilityAlways
+)
+
+type registeredTool struct {
+	tool       Tool
+	visibility ToolVisibility
+}
+
+// ToolRegistry stores all tool sources under their final, model-facing names.
+type ToolRegistry struct {
+	mu    sync.RWMutex
+	tools map[string]registeredTool
+}
+
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{tools: make(map[string]registeredTool)}
+}
+
+func (s *ToolRegistry) Clone() *ToolRegistry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	clone := &StableToolSet{
-		tools: make(map[string]Tool),
-	}
-
-	clone.tools = maps.Clone(s.tools)
-
-	return clone
+	return &ToolRegistry{tools: maps.Clone(s.tools)}
 }
 
-// NewStableToolSet creates a new stable tool set
-func NewStableToolSet() *StableToolSet {
-	return &StableToolSet{
-		tools: make(map[string]Tool),
-	}
+func (s *ToolRegistry) Add(tools ...Tool) {
+	s.Register(ToolVisibilityDefault, tools...)
 }
 
-// Add adds tools to the stable set
-func (s *StableToolSet) Add(tools ...Tool) {
+func (s *ToolRegistry) Register(visibility ToolVisibility, tools ...Tool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	for _, tool := range tools {
 		if tool != nil {
-			s.tools[tool.Name()] = tool
+			s.tools[tool.Name()] = registeredTool{tool, visibility}
 		}
 	}
 }
 
-// Get retrieves a tool by name
-func (s *StableToolSet) Get(name string) (Tool, bool) {
+func (s *ToolRegistry) Get(name string) (Tool, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	tool, ok := s.tools[name]
-	return tool, ok
+	entry, ok := s.tools[name]
+	return entry.tool, ok
 }
 
-// List returns all stable tools
-func (s *StableToolSet) List() []Tool {
+// Partition returns a deterministic snapshot for a run. Only default tools can be deferred.
+func (s *ToolRegistry) Partition(search bool) (visible, deferred []Tool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	result := make([]Tool, 0, len(s.tools))
-	for _, tool := range s.tools {
-		result = append(result, tool)
+	for _, name := range slices.Sorted(maps.Keys(s.tools)) {
+		entry := s.tools[name]
+		if search && entry.visibility != ToolVisibilityAlways {
+			deferred = append(deferred, entry.tool)
+		} else {
+			visible = append(visible, entry.tool)
+		}
 	}
-	return result
+	return
 }
 
-// Has checks if a tool exists
-func (s *StableToolSet) Has(name string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *ToolRegistry) List() []Tool {
+	all, _ := s.Partition(false)
+	return all
+}
 
-	_, ok := s.tools[name]
+func (s *ToolRegistry) Has(name string) bool {
+	_, ok := s.Get(name)
 	return ok
 }
 
-// Remove removes a tool
-func (s *StableToolSet) Remove(name string) {
+func (s *ToolRegistry) Remove(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	delete(s.tools, name)
 }
 
-// Count returns the number of tools
-func (s *StableToolSet) Count() int {
+func (s *ToolRegistry) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
 	return len(s.tools)
 }
 
-// DynamicToolRegistry is the interface for dynamic tool search and retrieval.
-// Implementations can use vector databases, semantic search, or any other backend.
-type DynamicToolRegistry interface {
-	// Search finds tools matching the query
-	Search(ctx context.Context, query string, limit int) ([]Tool, error)
+// StableToolSet is retained for callers of GetStableTools.
+// Deprecated: use ToolRegistry.
+type StableToolSet = ToolRegistry
 
-	// Get retrieves a specific tool by name
-	Get(ctx context.Context, name string) (Tool, error)
-
-	// Add adds tools to the registry (for custom implementations)
-	Add(ctx context.Context, tools ...Tool) error
-
-	// Remove removes tools from the registry
-	Remove(ctx context.Context, names ...string) error
-
-	// List returns all available tools
-	List(ctx context.Context) ([]Tool, error)
-
-	// Count returns the total number of tools
-	Count(ctx context.Context) (int, error)
-}
+// Deprecated: use NewToolRegistry.
+func NewStableToolSet() *ToolRegistry { return NewToolRegistry() }

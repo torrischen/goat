@@ -18,21 +18,23 @@ import (
 )
 
 type reactRun struct {
-	agent       *Agent
-	parentCtx   context.Context
-	ctx         *common.AgentContext
-	args        *common.AgentDoArgs
-	callOpts    []llm.Option
-	callbacks   *AgentCallbacks
-	signature   common.RunSignature
-	contextUID  common.ContextUID
-	messages    []*message.Message
-	eventStream streaming.Stream[common.AgentEvent]
-	maxStep     int
-	iterations  int
-	toolCalls   int
-	usage       *common.AgentUsage
-	settled     bool
+	agent        *Agent
+	parentCtx    context.Context
+	ctx          *common.AgentContext
+	args         *common.AgentDoArgs
+	callOpts     []llm.Option
+	visibleTools *common.ToolRegistry
+	toolDefs     []llm.ToolDef
+	callbacks    *AgentCallbacks
+	signature    common.RunSignature
+	contextUID   common.ContextUID
+	messages     []*message.Message
+	eventStream  streaming.Stream[common.AgentEvent]
+	maxStep      int
+	iterations   int
+	toolCalls    int
+	usage        *common.AgentUsage
+	settled      bool
 }
 
 type preparedToolCall struct {
@@ -153,24 +155,14 @@ func (r *reactRun) executeToolCalls(toolCalls []*message.ToolCall) ([]*message.T
 	toolUsages := make([]*common.AgentUsage, len(toolCalls))
 	prepared := make([]preparedToolCall, len(toolCalls))
 
-	// Query tools dynamically: first from stable tools, then from dynamic registry
+	// Resolve the whole batch before any parallel search can expose new tools.
 	for i, toolCall := range toolCalls {
 		if toolCall == nil {
 			continue
 		}
 		r.toolCalls++
 
-		var tool common.Tool
-
-		// First, check stable tools
-		if t, ok := r.agent.stableTools.Get(toolCall.Name); ok {
-			tool = t
-		} else if r.agent.dynamicRegistry != nil {
-			// Then, check dynamic registry
-			if t, err := r.agent.dynamicRegistry.Get(r.ctx, toolCall.Name); err == nil {
-				tool = t
-			}
-		}
+		tool, _ := r.visibleTools.Get(toolCall.Name)
 
 		item := preparedToolCall{
 			call:      toolCall,
@@ -416,7 +408,7 @@ func (r *reactRun) runLoop() error {
 
 		thinkResult, err := r.agent.think(r.ctx, &thinkArgs{
 			Messages: r.messages,
-		}, r.eventStream, r.callOpts...)
+		}, r.eventStream, r.modelOptions()...)
 		if err != nil {
 			return operationError("think", err)
 		}

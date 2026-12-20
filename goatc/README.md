@@ -118,6 +118,10 @@ agent:
   model_max_tokens_k: 128
   max_steps: 12
   enable_planning: true # ReAct planning tools; omit for plan_execute
+  tool_search:
+    enabled: false # true: discover MCP and plugin tools per run; builtins stay visible
+    limit: 10 # maximum matches per search
+    always_visible: [] # final tool names to expose without search
   parallel_tools: 3
   compress: true
   skills_dir: ./skills

@@ -104,11 +104,11 @@ func (builtinProvider) Load(
 		switch configuredTool.Name {
 		case config.BuiltinTerminal:
 			if configuredTool.Sandbox == nil || !configuredTool.Sandbox.Enabled {
-				agent.AddTool(ctx, agenttools.Terminal())
+				agent.AddAlwaysVisibleTools(ctx, agenttools.Terminal())
 				continue
 			}
 			sandbox := configuredTool.Sandbox
-			agent.AddTool(ctx, agenttools.TerminalWithSandbox(agenttools.SandboxConfig{
+			agent.AddAlwaysVisibleTools(ctx, agenttools.TerminalWithSandbox(agenttools.SandboxConfig{
 				BwrapPath:     sandbox.BwrapPath,
 				AllowedPaths:  append([]string(nil), sandbox.WritablePaths...),
 				ReadOnlyPaths: append([]string(nil), sandbox.ReadOnlyPaths...),
@@ -117,7 +117,7 @@ func (builtinProvider) Load(
 				PreserveEnv:   append([]string(nil), sandbox.PreserveEnv...),
 			}))
 		case config.BuiltinSubagents:
-			agent.AddTools(ctx, agenttools.SpawnSubAgent(agent), agenttools.GetSubAgentStatus())
+			agent.AddAlwaysVisibleTools(ctx, agenttools.SpawnSubAgent(agent), agenttools.GetSubAgentStatus())
 		default:
 			return nil, fmt.Errorf("unsupported builtin tool %q", configuredTool.Name)
 		}

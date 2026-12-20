@@ -50,32 +50,27 @@ func main() {
 	manager := ram.NewRAMContextManager()
 	agent := react.NewAgent(c, 128, manager)
 
-	// Create tool registry with specialized tools
-	registry := NewMockToolRegistry()
-	if err := registry.Add(ctx,
+	// Register specialized tools just as you would without search.
+	agent.AddTools(ctx,
 		imageResizeTool(),
 		imageCompressTool(),
 		imageRotateTool(),
 		databaseQueryTool(),
 		fileReadTool(),
 		fileWriteTool(),
-	); err != nil {
-		log.Fatalf("add tools to registry: %v", err)
-	}
+	)
 
-	// Enable tool search
-	if err := agent.EnableToolSearch(registry); err != nil {
+	if err := agent.EnableToolSearch(); err != nil {
 		log.Fatalf("enable tool search: %v", err)
 	}
 
 	fmt.Printf("Model: %s\nQuestion: %s\n\n", envOr("OPENAI_MODEL", "gpt-5.2"), *question)
-	fmt.Println("The agent will use search_tools to discover relevant tools from the registry.\n")
+	fmt.Println("The agent will use search_tools to discover relevant tools from the registry.")
 
 	signature, eventStream, err := agent.Do(ctx, &common.AgentDoArgs{
 		UserInput:             common.AgentUserInput{Text: *question},
 		MaxStep:               10,
 		Compress:              false,
-		EnableToolSearch:      true,
 		ToolSearchInstruction: "When you need capabilities not in your current tool set, use search_tools to discover relevant tools. Be specific in your search queries.",
 	})
 	if err != nil {
@@ -141,80 +136,6 @@ func newOpenAIModel(ctx context.Context) (goatllm.Client, error) {
 	opts = append(opts, goatllm.WithModel(envOr("OPENAI_MODEL", "gpt-5.6-terra")), goatllm.WithReasoningEffort("max"), goatllm.WithReasoningSummary("auto"))
 
 	return openaiprovider.New(opts...), nil
-}
-
-// MockToolRegistry implements a simple in-memory tool registry
-type MockToolRegistry struct {
-	mu    sync.RWMutex
-	tools map[string]common.Tool
-}
-
-func NewMockToolRegistry() *MockToolRegistry {
-	return &MockToolRegistry{
-		tools: make(map[string]common.Tool),
-	}
-}
-
-func (r *MockToolRegistry) Add(ctx context.Context, tools ...common.Tool) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, tool := range tools {
-		r.tools[tool.Name()] = tool
-	}
-	return nil
-}
-
-func (r *MockToolRegistry) Search(ctx context.Context, query string, limit int) ([]common.Tool, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	query = strings.ToLower(query)
-	var results []common.Tool
-	for _, tool := range r.tools {
-		name := strings.ToLower(tool.Name())
-		desc := strings.ToLower(tool.Description())
-		if strings.Contains(name, query) || strings.Contains(desc, query) {
-			results = append(results, tool)
-			if len(results) >= limit {
-				break
-			}
-		}
-	}
-	return results, nil
-}
-
-func (r *MockToolRegistry) Get(ctx context.Context, name string) (common.Tool, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if tool, ok := r.tools[name]; ok {
-		return tool, nil
-	}
-	return nil, fmt.Errorf("tool not found: %s", name)
-}
-
-func (r *MockToolRegistry) List(ctx context.Context) ([]common.Tool, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var result []common.Tool
-	for _, tool := range r.tools {
-		result = append(result, tool)
-	}
-	return result, nil
-}
-
-func (r *MockToolRegistry) Count(ctx context.Context) (int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.tools), nil
-}
-
-func (r *MockToolRegistry) Remove(ctx context.Context, names ...string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, name := range names {
-		delete(r.tools, name)
-	}
-	return nil
 }
 
 // Tool definitions

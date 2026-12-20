@@ -1,71 +1,110 @@
 package react
 
 import (
-	"fmt"
-	"strings"
+	"context"
+	"errors"
+	"slices"
 
 	"github.com/torrischen/goat/agent/common"
+	"github.com/torrischen/goat/agent/tools"
 )
 
-// buildToolSearchContext generates the tool search context for the system prompt
-func buildToolSearchContext(task string, tools []common.Tool) string {
-	if len(tools) == 0 {
-		return ""
+type toolSearchConfig struct {
+	enabled  bool
+	searcher common.ToolSearcher
+	limit    int
+	always   []string
+}
+
+type ToolSearchOption func(*toolSearchConfig)
+
+// WithToolSearcher uses a caller-managed index. The agent only calls Search.
+func WithToolSearcher(searcher common.ToolSearcher) ToolSearchOption {
+	return func(c *toolSearchConfig) { c.searcher = searcher }
+}
+
+func WithToolSearchLimit(limit int) ToolSearchOption {
+	return func(c *toolSearchConfig) { c.limit = limit }
+}
+
+// WithAlwaysVisibleTools pins final (sanitized) tool names, including tools registered later.
+func WithAlwaysVisibleTools(names ...string) ToolSearchOption {
+	return func(c *toolSearchConfig) { c.always = append(c.always, names...) }
+}
+
+// EnableToolSearch configures discovery for subsequent runs.
+func (a *Agent) EnableToolSearch(opts ...ToolSearchOption) error {
+	cfg := toolSearchConfig{enabled: true, limit: 10}
+	for _, opt := range opts {
+		if opt == nil {
+			return errors.New("nil tool search option")
+		}
+		opt(&cfg)
+	}
+	if cfg.limit <= 0 {
+		return errors.New("tool search requires a positive limit")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.search = cfg
+	return nil
+}
+
+// Snapshot registration and feature flags together. Only the run's visible set grows.
+func (a *Agent) toolsForRun(args *common.AgentDoArgs) (*common.ToolRegistry, bool, bool) {
+	a.mu.RLock()
+	cfg, skills := a.search, a.skillsEnabled
+	enabled := cfg.enabled || args.EnableToolSearch
+	initial, deferred := a.registry.Partition(enabled)
+	a.mu.RUnlock()
+
+	visible := common.NewToolRegistry()
+	visible.Add(initial...)
+	if !args.EnablePlanning {
+		visible.Remove(tools.InternalToolGeneratePlan)
+		visible.Remove(tools.InternalToolUpdatePlan)
+	}
+	if !enabled {
+		return visible, skills, false
+	}
+	if cfg.limit == 0 {
+		cfg.limit = 10
+	}
+	if args.ToolSearchLimit > 0 {
+		cfg.limit = args.ToolSearchLimit
 	}
 
-	var builder strings.Builder
-	builder.WriteString(fmt.Sprintf("For your task: \"%s\"\n\n", task))
-	builder.WriteString("The following specialized tools have been selected and are available:\n\n")
-
-	for i, tool := range tools {
-		builder.WriteString(fmt.Sprintf("%d. **%s**\n", i+1, tool.Name()))
-		builder.WriteString(fmt.Sprintf("   %s\n\n", tool.Description()))
-
-		params := tool.Parameters()
-		if params != nil {
-			if props, ok := params["properties"].(map[string]any); ok && len(props) > 0 {
-				builder.WriteString("   Parameters:\n")
-
-				var required []string
-				if req, ok := params["required"].([]any); ok {
-					for _, r := range req {
-						if str, ok := r.(string); ok {
-							required = append(required, str)
-						}
-					}
-				} else if req, ok := params["required"].([]string); ok {
-					required = req
+	byName := make(map[string]common.Tool, len(deferred))
+	for _, t := range deferred {
+		if slices.Contains(cfg.always, t.Name()) {
+			visible.Add(t)
+			continue
+		}
+		byName[t.Name()] = t
+	}
+	if cfg.searcher == nil {
+		cfg.searcher = tools.NewKeywordSearcher(byName)
+	}
+	discover := func(ctx context.Context, query string, limit int) ([]common.Tool, error) {
+		matches, err := cfg.searcher.Search(ctx, query, limit)
+		if err != nil {
+			return nil, err
+		}
+		// Resolve only registered candidates, never arbitrary names returned by an index.
+		seen := make(map[string]bool)
+		var found []common.Tool
+		for _, match := range matches {
+			if t := byName[match.Name]; t != nil && !seen[match.Name] {
+				seen[match.Name] = true
+				found = append(found, t)
+				if len(found) == limit {
+					break
 				}
-
-				for propName, propVal := range props {
-					if propMap, ok := propVal.(map[string]any); ok {
-						propType, _ := propMap["type"].(string)
-						propDesc, _ := propMap["description"].(string)
-
-						isRequired := false
-						for _, r := range required {
-							if r == propName {
-								isRequired = true
-								break
-							}
-						}
-
-						requiredTag := ""
-						if isRequired {
-							requiredTag = " (required)"
-						}
-
-						if propDesc != "" {
-							builder.WriteString(fmt.Sprintf("   - `%s` (%s)%s: %s\n", propName, propType, requiredTag, propDesc))
-						} else {
-							builder.WriteString(fmt.Sprintf("   - `%s` (%s)%s\n", propName, propType, requiredTag))
-						}
-					}
-				}
-				builder.WriteString("\n")
 			}
 		}
+		visible.Add(found...)
+		return found, nil
 	}
-
-	return builder.String()
+	visible.Add(tools.SearchTools(discover, cfg.limit))
+	return visible, skills, true
 }

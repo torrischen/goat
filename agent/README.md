@@ -16,7 +16,7 @@ The `react` implementation lets the model decide whether and how to call tools. 
 - **Task planning** with plan creation, updates, and parallel execution of multiple tools.
 - **Skills system** with per-run skill loading from a configurable directory, propagated to tools through `AgentContext` metadata.
 - **Dynamic tool discovery** with searchable tool registries that allow agents to discover and use specialized tools on-demand.
-- **Tool registry architecture** separating stable tools (always available) from dynamic tools (discovered via search).
+- **Unified tool registry** with optional per-run discovery for local, MCP, and plugin tools.
 - **Plugin ecosystem** supporting MCP tools, Go shared-library plugins, and gRPC tool plugins.
 - **Multimodal input** supporting text, image URL, Base64 image, and binary image input.
 - **Event streaming** with a per-run event stream returned directly by `Do`, with model deltas, tool lifecycle events, aggregate token usage, explicit terminal states, and final-answer webhooks.
@@ -34,7 +34,7 @@ agent/
 │   ├── event.go             # Strongly typed runtime events
 │   ├── mcp_tool.go          # MCP Tool to common.Tool adapter
 │   ├── tool.go              # Tool, ToolResult, and JSON Schema helpers
-│   └── tool_registry.go     # StableToolSet and DynamicToolRegistry interfaces
+│   └── tool_registry.go     # ToolRegistry, visibility and ToolSearcher
 ├── contextmgr/
 │   ├── context_manager.go   # Manager state machine
 │   ├── store.go             # Typed Store contract
@@ -262,7 +262,7 @@ The main fields in `common.AgentDoArgs` are:
 | `ToolExecutionOptions` | Controls parallel tool execution and maximum concurrency. |
 | `SkillsDir` | Skill root for this run. Empty uses `skills`; the resolved path is available through `AgentContext` metadata. |
 | `SkillUsageInstruction` | Tells the model when and how to use skills. |
-| `EnableToolSearch` | Enables dynamic tool discovery via the `search_tools` tool (requires `EnableToolSearch()` to be called first). |
+| `EnableToolSearch` | Enables discovery for this run only. Agent-level `EnableToolSearch()` applies to all runs. |
 | `ToolSearchLimit` | Maximum number of tools to return from a search query (default: 10). |
 | `ToolSearchInstruction` | Tells the model when and how to use tool search for discovering specialized capabilities. |
 
@@ -421,52 +421,31 @@ The model reads full skill files on demand instead of placing all skill content 
 
 ### Dynamic tool discovery
 
-The agent supports a two-tier tool architecture:
-
-1. **Stable tools** - Always available to the agent and exposed in every model call
-2. **Dynamic tools** - Stored in a searchable registry and discovered on-demand
-
-Enable dynamic tool discovery with a registry implementation:
+Use the same registration APIs with or without search. Registration order relative to enabling search does not matter.
 
 ```go
-// Create a tool registry (implement DynamicToolRegistry interface)
-registry := NewYourToolRegistry()
-
-// Enable tool search functionality
-if err := agent.EnableToolSearch(registry); err != nil {
+agent.AddTools(ctx, resize, compress)
+agent.AddAlwaysVisibleTools(ctx, readFile)
+if err := agent.EnableToolSearch(); err != nil {
 	log.Fatal(err)
 }
-
-// The agent can now use search_tools to discover relevant tools
-_, events, err := agent.Do(ctx, &common.AgentDoArgs{
-	UserInput: common.AgentUserInput{Text: "Process this image"},
-	EnableToolSearch: true,
-	ToolSearchInstruction: "Use search_tools when you need capabilities beyond your current tool set.",
-})
 ```
 
-When tool search is enabled, the agent gains access to the built-in `search_tools` tool. The agent can call `search_tools(query="image processing", limit=5)` to discover relevant tools from the registry. The search results provide tool names, descriptions, and parameter information in the LLM's context. When the agent calls a discovered tool, it is retrieved from the registry on-demand.
+Without search, all enabled tools are visible. With search, the model initially sees `search_tools`, explicitly pinned tools, and enabled internal tools (including planning and skills). These tools do not consume search slots. Local, MCP, shared-library, and RPC tools are searchable by name and description. Each run snapshots the registry at startup.
 
-**Key concepts:**
-- Tool information is visible in the **LLM context** after search
-- Tools are **dynamically retrieved** from the registry when invoked
-- Tool availability persists in context for the rest of the conversation
-- No pre-loading required - tools are fetched on-demand
+After `search_tools(query="image resize", limit=5)`, matching tool schemas appear in the next model request. Only visible tools can execute. Parallel searches accumulate results for the rest of this run, not subsequent runs in the same conversation.
 
-A `DynamicToolRegistry` implementation must provide:
+Optional settings: `react.WithToolSearchLimit(5)` (default 10), `react.WithAlwaysVisibleTools("read_file")` (final registered names), and `react.WithToolSearcher(custom)` for a concurrency-safe ranker implementing `common.ToolSearcher`:
 
 ```go
-type DynamicToolRegistry interface {
-	Search(ctx context.Context, query string, limit int) ([]Tool, error)
-	Get(ctx context.Context, name string) (Tool, error)
-	Add(ctx context.Context, tools ...Tool) error
-	Remove(ctx context.Context, names ...string) error
-	List(ctx context.Context) ([]Tool, error)
-	Count(ctx context.Context) (int, error)
+type ToolSearcher interface {
+    Upsert(ctx context.Context, docs ...common.ToolDocument) error
+    Remove(ctx context.Context, names ...string) error
+    Search(ctx context.Context, query string, limit int) ([]common.ToolMatch, error)
 }
 ```
 
-See `example/tool_search/` for a complete working example with an in-memory registry.
+For a custom searcher, manage `Upsert` and `Remove` yourself using final registered tool names. The agent calls only `Search` and resolves matches against the run's searchable tools. The default keyword search requires no index management. See `example/tool_search/`.
 
 ### MCP
 
@@ -474,35 +453,17 @@ See `example/tool_search/` for a complete working example with an in-memory regi
 err := agent.RegisterMCPTools(ctx, mcpClient)
 ```
 
-This registers MCP tools as **stable tools** (always available). To register MCP tools in the dynamic registry instead:
-
-```go
-// Enable tool search first
-agent.EnableToolSearch(registry)
-
-// Register MCP tools to the dynamic registry
-closers, err := agent.RegisterMCPToolsToDynamic(ctx, "localhost:50051")
-if err != nil {
-	log.Fatal(err)
-}
-defer func() {
-	for _, closer := range closers {
-		closer.Close()
-	}
-}()
-```
-
-`RegisterMCPToolsToDynamic` requires tool search to be enabled and adds MCP tools to the dynamic registry where they can be discovered via `search_tools`.
+This lists tools using an initialized MCP client. Search defers sending schemas to the model, not connecting to the server. For RPC plugins previously loaded with `RegisterMCPToolsToDynamic`, use `LoadRPCPluginTools` instead.
 
 You can also call `common.ListMCPTools(ctx, mcpClient)` directly to obtain `[]common.Tool`. MCP text, resource, and structured results are converted into agent tool results.
 
 ### Plugins
 
 ```go
-// Load Go .so plugins from a directory (added to stable tools)
+// Load Go .so plugins from a directory
 err := agent.LoadSharedLibPluginTools(ctx, "./plugins")
 
-// Connect to one or more gRPC tool-plugin services (added to stable tools)
+// Connect to one or more gRPC tool-plugin services
 closers, err := agent.LoadRPCPluginTools(ctx, "127.0.0.1:50051")
 ```
 

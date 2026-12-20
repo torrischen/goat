@@ -1,135 +1,127 @@
 package tools
 
 import (
+	"cmp"
+	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
+	"unicode"
 
 	"github.com/torrischen/goat/agent/common"
-	"github.com/torrischen/goat/util/logging"
 )
 
-const (
-	InternalToolSearchTools = "search_tools"
-)
+const InternalToolSearchTools = "search_tools"
 
-// SearchTools returns a tool that allows the agent to search for relevant tools
-// based on a task description. The tool returns detailed information about found
-// tools, which can then be called directly by the agent. Tools are dynamically
-// queried from the registry at execution time, ensuring they are always up-to-date.
-func SearchTools(registry common.DynamicToolRegistry) common.Tool {
-	f := func(actx *common.AgentContext, args map[string]any) common.ToolResult {
-		query, ok := args["query"].(string)
-		if !ok || query == "" {
-			return common.NewDefaultToolResult("query parameter is missing or invalid.")
-		}
-
-		limit := 10 // default limit
-		if limitVal, ok := args["limit"].(float64); ok && limitVal > 0 {
-			limit = int(limitVal)
-		}
-
-		// Search for relevant tools using the captured registry
-		tools, err := registry.Search(actx, query, limit)
-		if err != nil {
-			logging.Errorf("Failed to search tools: %v", err)
-			return common.NewDefaultToolResult(fmt.Sprintf("Failed to search tools: %v", err))
-		}
-
-		if len(tools) == 0 {
-			return common.NewDefaultToolResult(fmt.Sprintf("No tools found for query: %q", query))
-		}
-
-		// Format the search results with detailed information
-		var builder strings.Builder
-		builder.WriteString(fmt.Sprintf("Found %d relevant tools for query: %q\n\n", len(tools), query))
-		builder.WriteString("These tools are now available and can be called directly by their names:\n\n")
-
-		for i, tool := range tools {
-			builder.WriteString(fmt.Sprintf("%d. **%s**\n", i+1, tool.Name()))
-			builder.WriteString(fmt.Sprintf("   %s\n", tool.Description()))
-
-			// Show parameter details
-			params := tool.Parameters()
-			if params != nil {
-				if props, ok := params["properties"].(map[string]any); ok && len(props) > 0 {
-					var required []string
-					if req, ok := params["required"].([]any); ok {
-						for _, r := range req {
-							if str, ok := r.(string); ok {
-								required = append(required, str)
-							}
-						}
-					} else if req, ok := params["required"].([]string); ok {
-						required = req
-					}
-
-					builder.WriteString("   Parameters:\n")
-					for propName, propVal := range props {
-						if propMap, ok := propVal.(map[string]any); ok {
-							propType, _ := propMap["type"].(string)
-							propDesc, _ := propMap["description"].(string)
-
-							isRequired := false
-							for _, r := range required {
-								if r == propName {
-									isRequired = true
-									break
-								}
-							}
-
-							requiredTag := ""
-							if isRequired {
-								requiredTag = " (required)"
-							}
-
-							if propDesc != "" {
-								builder.WriteString(fmt.Sprintf("   - `%s` (%s)%s: %s\n", propName, propType, requiredTag, propDesc))
-							} else {
-								builder.WriteString(fmt.Sprintf("   - `%s` (%s)%s\n", propName, propType, requiredTag))
-							}
-						}
-					}
-				}
-			}
-			builder.WriteString("\n")
-		}
-
-		builder.WriteString("You can now call these tools directly by their names, just like your standard tools.")
-
-		return common.NewDefaultToolResult(builder.String())
-	}
-
-	return &common.DefaultTool{
-		ToolName: InternalToolSearchTools,
-		ToolDescription: `Search for relevant tools based on a task description. This tool returns information about available tools that match your query. The tools can then be called directly by their names.
-
-When to use:
-- You need a capability that is not provided by your current tools
-- You want to discover tools for a specific domain or task
-- You are starting a new task and want to find specialized tools
-
-Example queries:
-- "image processing" - find tools for working with images
-- "database operations" - find tools for database interaction
-- "file compression" - find tools for compressing files
-- "web scraping" - find tools for extracting web data
-
-After searching, you can immediately call the found tools by their names.`,
-		ToolParameters: common.NewToolParameters(
-			common.ToolProperty{
-				Name:        "query",
-				Type:        "string",
-				Description: "The task description or capability you're looking for",
-				Required:    true,
-			},
-			common.ToolProperty{
-				Name:        "limit",
-				Type:        "number",
-				Description: "Maximum number of tools to return (default: 10)",
-				Required:    false,
-			},
-		),
-		F: f,
-	}
+// KeywordSearcher ranks name matches above description matches, breaking ties by name.
+type KeywordSearcher struct {
+	mu   sync.RWMutex
+	docs map[string]keywordDocument
 }
 
+type keywordDocument struct{ name, description string }
+
+// NewKeywordSearcher builds the default keyword searcher for a run.
+func NewKeywordSearcher(candidates map[string]common.Tool) *KeywordSearcher {
+	s := &KeywordSearcher{docs: make(map[string]keywordDocument, len(candidates))}
+	for name, t := range candidates {
+		s.docs[name] = keywordDocument{strings.ToLower(name), strings.ToLower(t.Description())}
+	}
+	return s
+}
+
+func (s *KeywordSearcher) Upsert(ctx context.Context, docs ...common.ToolDocument) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.docs == nil {
+		s.docs = make(map[string]keywordDocument)
+	}
+	for _, doc := range docs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.docs[doc.Name] = keywordDocument{strings.ToLower(doc.Name), strings.ToLower(doc.Description)}
+	}
+	return nil
+}
+
+func (s *KeywordSearcher) Remove(ctx context.Context, names ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		delete(s.docs, name)
+	}
+	return nil
+}
+
+func (s *KeywordSearcher) Search(ctx context.Context, query string, limit int) ([]common.ToolMatch, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	terms := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+	var matches []common.ToolMatch
+	for name, doc := range s.docs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		score := 0.0
+		for _, term := range terms {
+			if strings.Contains(doc.name, term) {
+				score += 3
+			} else if strings.Contains(doc.description, term) {
+				score++
+			}
+		}
+		if score > 0 {
+			matches = append(matches, common.ToolMatch{Name: name, Score: score})
+		}
+	}
+	slices.SortFunc(matches, func(a, b common.ToolMatch) int {
+		return cmp.Or(cmp.Compare(b.Score, a.Score), strings.Compare(a.Name, b.Name))
+	})
+	if limit > 0 && len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches, nil
+}
+
+// SearchTools binds discovery to the current run. Full schemas are sent with the next model call.
+func SearchTools(discover func(context.Context, string, int) ([]common.Tool, error), maxResults int) common.Tool {
+	return &common.DefaultTool{
+		ToolName:        InternalToolSearchTools,
+		ToolDescription: "Search for missing capabilities by tool name or description. Matching tools become callable on the next turn of this run.",
+		ToolParameters: common.NewToolParameters(
+			common.ToolProperty{Name: "query", Type: "string", Description: "Keywords describing the desired capability", Required: true},
+			common.ToolProperty{Name: "limit", Type: "integer", Description: fmt.Sprintf("Maximum results (default and cap: %d)", maxResults)},
+		),
+		F: func(ctx *common.AgentContext, args map[string]any) common.ToolResult {
+			query, _ := args["query"].(string)
+			query = strings.TrimSpace(query)
+			if query == "" {
+				return common.NewDefaultToolResult("query parameter is missing or invalid.")
+			}
+			limit := maxResults
+			if n, ok := args["limit"].(float64); ok && n >= 1 && n < float64(limit) {
+				limit = int(n)
+			}
+			matches, err := discover(ctx, query, limit)
+			if err != nil {
+				return common.NewDefaultToolResult("Failed to search tools: " + err.Error())
+			}
+			if len(matches) == 0 {
+				return common.NewDefaultToolResult("No tools found for query: " + query)
+			}
+			var result strings.Builder
+			result.WriteString("Available on the next turn:\n")
+			for _, t := range matches {
+				fmt.Fprintf(&result, "%s: %s\n", t.Name(), t.Description())
+			}
+			return common.NewDefaultToolResult(result.String())
+		},
+	}
+}

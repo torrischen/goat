@@ -30,15 +30,14 @@ var _ common.Agent = (*Agent)(nil)
 const settleRunTimeout = 5 * time.Second
 
 type Agent struct {
-	mu                *sync.RWMutex
-	contextManager    *contextmgr.Manager
-	skillsEnabled     bool
-	toolSearchEnabled bool
-	llmClient         llm.Client
-	stableTools       *common.StableToolSet
-	dynamicRegistry   common.DynamicToolRegistry // nil if tool search not enabled
-	modelMaxTokensK   int
-	callbacks         *AgentCallbacks
+	mu              *sync.RWMutex
+	contextManager  *contextmgr.Manager
+	skillsEnabled   bool
+	search          toolSearchConfig
+	llmClient       llm.Client
+	registry        *common.ToolRegistry
+	modelMaxTokensK int
+	callbacks       *AgentCallbacks
 }
 
 // NewAgent creates a tool-calling agent backed by an llm.Client.
@@ -66,8 +65,7 @@ func NewAgent(
 		contextManager:  manager,
 		llmClient:       client,
 		modelMaxTokensK: modelMaxTokensK,
-		stableTools:     common.NewStableToolSet(),
-		dynamicRegistry: nil, // Only set when EnableToolSearch is called
+		registry:        common.NewToolRegistry(),
 		callbacks:       nil,
 	}
 
@@ -75,8 +73,7 @@ func NewAgent(
 		a.contextManager = ram.NewRAMContextManager()
 	}
 
-	a.AddTools(
-		context.TODO(),
+	a.registerToolsLocked(common.ToolVisibilityAlways,
 		tools.GeneratePlan(),
 		tools.UpdatePlan(),
 	)
@@ -89,15 +86,14 @@ func (a *Agent) Clone() *Agent {
 	defer a.mu.RUnlock()
 
 	clone := &Agent{
-		mu:                &sync.RWMutex{},
-		contextManager:    a.contextManager,
-		skillsEnabled:     a.skillsEnabled,
-		toolSearchEnabled: a.toolSearchEnabled,
-		llmClient:         a.llmClient,
-		stableTools:       a.stableTools.Clone(),
-		dynamicRegistry:   a.dynamicRegistry,
-		modelMaxTokensK:   a.modelMaxTokensK,
-		callbacks:         cloneCallbacks(a.callbacks),
+		mu:              &sync.RWMutex{},
+		contextManager:  a.contextManager,
+		skillsEnabled:   a.skillsEnabled,
+		search:          a.search,
+		llmClient:       a.llmClient,
+		registry:        a.registry.Clone(),
+		modelMaxTokensK: a.modelMaxTokensK,
+		callbacks:       cloneCallbacks(a.callbacks),
 	}
 
 	return clone
@@ -120,7 +116,17 @@ func (a *Agent) GetCallbacks() *AgentCallbacks {
 func (a *Agent) AddTools(ctx context.Context, tool ...common.Tool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.registerToolsLocked(common.ToolVisibilityDefault, tool...)
+}
 
+// AddAlwaysVisibleTools keeps these tools available without discovery in every run.
+func (a *Agent) AddAlwaysVisibleTools(ctx context.Context, tool ...common.Tool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.registerToolsLocked(common.ToolVisibilityAlways, tool...)
+}
+
+func (a *Agent) registerToolsLocked(visibility common.ToolVisibility, tool ...common.Tool) {
 	for _, t := range tool {
 		if t == nil {
 			continue
@@ -134,12 +140,12 @@ func (a *Agent) AddTools(ctx context.Context, tool ...common.Tool) {
 
 		finalName := sanitized
 
-		// Check if tool already exists in stable tools
-		if a.stableTools.Has(finalName) {
+		// Reserve the run-local search tool name even before search is enabled.
+		if finalName == tools.InternalToolSearchTools || a.registry.Has(finalName) {
 			// Tool exists, find unique name
 			for i := 2; ; i++ {
 				candidate := fmt.Sprintf("%s_%d", sanitized, i)
-				if !a.stableTools.Has(candidate) {
+				if !a.registry.Has(candidate) {
 					finalName = candidate
 					break
 				}
@@ -151,7 +157,7 @@ func (a *Agent) AddTools(ctx context.Context, tool ...common.Tool) {
 		}
 
 		wrapped := common.WrapToolName(t, finalName)
-		a.stableTools.Add(wrapped)
+		a.registry.Register(visibility, wrapped)
 	}
 }
 
@@ -163,15 +169,12 @@ func (a *Agent) AddTool(ctx context.Context, tool common.Tool) {
 // loaded dynamically by the agent through the list_available_skills tool.
 func (a *Agent) EnableSkills() {
 	a.mu.Lock()
-	alreadyEnabled := a.skillsEnabled
-	a.skillsEnabled = true
-	a.mu.Unlock()
-
-	if alreadyEnabled {
+	defer a.mu.Unlock()
+	if a.skillsEnabled {
 		return
 	}
-	a.AddTools(
-		context.TODO(),
+	a.skillsEnabled = true
+	a.registerToolsLocked(common.ToolVisibilityAlways,
 		tools.ListAvailableSkills(),
 		tools.LoadSkills(),
 		tools.ReadSpecifiedFileInSkill(),
@@ -188,9 +191,7 @@ func (a *Agent) RegisterMCPTools(ctx context.Context, cli client.MCPClient) erro
 		return err
 	}
 
-	for _, t := range tools {
-		a.AddTool(ctx, t)
-	}
+	a.AddTools(ctx, tools...)
 
 	return nil
 }
@@ -259,111 +260,10 @@ func (a *Agent) LoadRPCPluginTools(ctx context.Context, address ...string) ([]io
 	return resources, nil
 }
 
-// EnableToolSearch enables tool search functionality with the provided registry.
-// The registry parameter is required and must be a valid DynamicToolRegistry implementation.
-func (a *Agent) EnableToolSearch(registry common.DynamicToolRegistry) error {
-	if registry == nil {
-		return fmt.Errorf("registry cannot be nil")
-	}
+// GetStableTools returns the unified registry, including tools deferred by search.
+func (a *Agent) GetStableTools() *common.ToolRegistry { return a.registry }
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	alreadyEnabled := a.toolSearchEnabled
-	a.toolSearchEnabled = true
-	a.dynamicRegistry = registry
-
-	if alreadyEnabled {
-		return nil
-	}
-
-	// Add search_tools to stable tools
-	searchTool := tools.SearchTools(a.dynamicRegistry)
-	a.stableTools.Add(searchTool)
-
-	return nil
-}
-
-// GetDynamicRegistry returns the dynamic tool registry (nil if not enabled).
-func (a *Agent) GetDynamicRegistry() common.DynamicToolRegistry {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.dynamicRegistry
-}
-
-// GetStableTools returns the stable tool set.
-func (a *Agent) GetStableTools() *common.StableToolSet {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.stableTools
-}
-
-// RegisterMCPToolsToDynamic registers MCP tools to the dynamic registry.
-// Tool search must be enabled before calling this method.
-func (a *Agent) RegisterMCPToolsToDynamic(ctx context.Context, address ...string) ([]io.Closer, error) {
-	a.mu.RLock()
-	registry := a.dynamicRegistry
-	toolSearchEnabled := a.toolSearchEnabled
-	a.mu.RUnlock()
-
-	if !toolSearchEnabled || registry == nil {
-		return nil, fmt.Errorf("tool search must be enabled before registering MCP tools to dynamic registry")
-	}
-
-	plugins := make([]toolplugin.ToolPlugin, 0, len(address))
-	resources := make([]io.Closer, 0, len(address))
-	rollback := func() {
-		for i := len(resources) - 1; i >= 0; i-- {
-			if err := resources[i].Close(); err != nil {
-				logging.Errorf("RegisterMCPToolsToDynamic close error: %v", err)
-			}
-		}
-	}
-
-	for _, addr := range address {
-		ps, closer, err := toolplugin.LoadPluginsFromRPC(addr)
-		if err != nil {
-			rollback()
-			logging.Errorf("RegisterMCPToolsToDynamic error from address %s: %v", addr, err)
-			return nil, err
-		}
-		resources = append(resources, closer)
-
-		if err := ps.Ping(); err != nil {
-			rollback()
-			logging.Errorf("RegisterMCPToolsToDynamic ping error for plugin %s: %v", ps.Name(), err)
-			return nil, err
-		}
-
-		plugins = append(plugins, ps)
-	}
-
-	// Convert plugins to tools and add to dynamic registry
-	mcpTools := make([]common.Tool, 0, len(plugins))
-	for _, p := range plugins {
-		tool := common.NewDefaultTool(
-			p.Name(),
-			p.Description(),
-			p.Parameters(),
-			p.Execute,
-		)
-		mcpTools = append(mcpTools, tool)
-	}
-
-	if err := registry.Add(ctx, mcpTools...); err != nil {
-		rollback()
-		logging.Errorf("RegisterMCPToolsToDynamic add tools to registry error: %v", err)
-		return nil, err
-	}
-
-	return resources, nil
-}
-
-func (a *Agent) buildSystemPrompt(args *common.AgentDoArgs) string {
-	a.mu.RLock()
-	skillsEnabled := a.skillsEnabled
-	toolSearchEnabled := a.toolSearchEnabled
-	a.mu.RUnlock()
+func buildSystemPrompt(args *common.AgentDoArgs, skillsEnabled, toolSearchEnabled bool) string {
 
 	return renderReactSystemPrompt(
 		args.EnablePlanning,
@@ -646,7 +546,8 @@ func (a *Agent) Do(
 	var contextUID common.ContextUID
 	var messages []*message.Message
 
-	systemPrompt := a.buildSystemPrompt(args)
+	runTools, skillsEnabled, searchEnabled := a.toolsForRun(args)
+	systemPrompt := buildSystemPrompt(args, skillsEnabled, searchEnabled)
 
 	// Initialize or restore conversation
 	if args.ContextUID == "" {
@@ -753,10 +654,6 @@ func (a *Agent) Do(
 
 	callOpts := append([]llm.Option{}, opts...)
 	callOpts = append(callOpts, llm.WithPromptCacheKey("agent:"+contextUID.String()))
-	agenticTools := a.buildToolsForCall(args.EnablePlanning)
-	if len(agenticTools) > 0 {
-		callOpts = append(callOpts, llm.WithTools(agenticTools))
-	}
 
 	eventStream := streaming.NewStream[common.AgentEvent](64)
 	if err := eventStream.WriteWithContext(ctx, common.TurnStartedEvent{
@@ -790,18 +687,19 @@ func (a *Agent) Do(
 	}
 
 	run := &reactRun{
-		agent:       a,
-		parentCtx:   ctx,
-		ctx:         actx,
-		args:        args,
-		callOpts:    callOpts,
-		callbacks:   cbs,
-		signature:   runSignature,
-		contextUID:  contextUID,
-		messages:    messages,
-		eventStream: eventStream,
-		maxStep:     maxStep,
-		usage:       &common.AgentUsage{},
+		agent:        a,
+		parentCtx:    ctx,
+		ctx:          actx,
+		args:         args,
+		callOpts:     callOpts,
+		visibleTools: runTools,
+		callbacks:    cbs,
+		signature:    runSignature,
+		contextUID:   contextUID,
+		messages:     messages,
+		eventStream:  eventStream,
+		maxStep:      maxStep,
+		usage:        &common.AgentUsage{},
 	}
 
 	go run.execute()
