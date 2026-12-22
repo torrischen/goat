@@ -11,6 +11,47 @@ import (
 	"github.com/torrischen/goat/streaming"
 )
 
+func TestOnTurnCompleteFinalAnswer(t *testing.T) {
+	for _, mode := range []string{"direct", "max-step"} {
+		t.Run(mode, func(t *testing.T) {
+			responses := [][]*message.Message{{message.AssistantTextMessage("final answer")}}
+			if mode == "max-step" {
+				call := &message.Message{Role: message.RoleAssistant, Blocks: []*message.ContentBlock{{
+					Kind: message.BlockToolCall, ToolCall: &message.ToolCall{CallID: "1", Name: "missing", Arguments: "{}"},
+				}}}
+				responses = append([][]*message.Message{{call}}, responses...)
+			}
+			agent := NewAgent(&llmtest.Mock{StreamResponses: responses}, 128, nil)
+			var got string
+			agent.SetCallbacks(&AgentCallbacks{OnTurnComplete: func(_ context.Context, args *CallbackTurnCompleteArgs) error {
+				got = args.FinalAnswer
+				return nil
+			}})
+			_, events, err := agent.Do(t.Context(), &common.AgentDoArgs{
+				UserInput: common.AgentUserInput{Text: "question"}, MaxStep: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				event, err := events.Read()
+				if err == streaming.ErrStreamClosed {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if failure, ok := event.(common.TurnFailedEvent); ok {
+					t.Fatal(failure.Error)
+				}
+			}
+			if got != "final answer" {
+				t.Fatalf("FinalAnswer = %q, want final answer", got)
+			}
+		})
+	}
+}
+
 func TestGenerateFinalAnswerUsesSystemRequirementsWithoutRepeatingThem(t *testing.T) {
 	model := &llmtest.Mock{
 		StreamResponses: [][]*message.Message{{message.AssistantTextMessage("done")}},

@@ -57,3 +57,9 @@ type Store interface {
 The head stores committed and pending watermarks, finalization state, and the latest valid settled run metadata. `Replace` invalidates previous fork points. Message rows are addressed by context UID, lane, and sequence. Pending rows become visible to `Load` only after `CommitTurn` or a completed `SettleRun` advances the committed watermark.
 
 MongoDB configuration supports `URI`, `Database`, `ContextCollection`, and `MessageCollection`. `Collection` remains a shorthand for the context collection; its message collection is `<collection>_messages`. MySQL accepts either a complete `DSN` or `Host`, `Port`, `User`, `Password`, and `Database`.
+
+### DynamoDB snapshots
+
+DynamoDB reads all pages with strong consistency. New contexts and replacements use generation-specific committed sort keys; pending keys are unchanged. Replacement stages a fresh range before conditionally publishing the head. The manager uses the optional `ReadMessagesAtHead` method to pin reads to the loaded generation. Direct store users should reload the head after creation or replacement before issuing another update.
+
+Existing unprefixed `MSG#...` histories remain readable without a migration. **Stop old DynamoDB clients before upgrading**: they do not understand the new keys and must not access upgraded contexts. Retired ranges are cleaned up on a best-effort basis after five minutes. A process exit, ambiguous write result or cleanup failure can leave invisible rows until `DeleteContext` sweeps the partition. Do not recreate the same UID while deletion is in progress.

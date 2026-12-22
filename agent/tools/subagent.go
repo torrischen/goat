@@ -17,6 +17,7 @@ import (
 const (
 	InternalToolSpawnSubAgent     = "spawn_subagent"
 	InternalToolGetSubAgentStatus = "get_subagent_status"
+	subAgentResultTTL             = time.Hour
 )
 
 // SubAgentStatus represents the status of a subagent execution
@@ -64,14 +65,30 @@ func (r *SubAgentRegistry) Get(subID string) (*SubAgentInfo, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	info, exists := r.agents[subID]
-	return info, exists
+	if !exists {
+		return nil, false
+	}
+	snapshot := *info
+	return &snapshot, true
 }
 
 func (r *SubAgentRegistry) Update(subID string, fn func(*SubAgentInfo)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if info, exists := r.agents[subID]; exists {
+		wasRunning := info.Status == SubAgentStatusRunning
 		fn(info)
+		if wasRunning && info.Status != SubAgentStatusRunning {
+			// Keep terminal results available for polling, even if no more tasks start.
+			time.AfterFunc(subAgentResultTTL, func() {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				// A newer task may have reused this ID.
+				if r.agents[subID] == info && info.Status != SubAgentStatusRunning {
+					delete(r.agents, subID)
+				}
+			})
+		}
 	}
 }
 
@@ -86,7 +103,8 @@ func (r *SubAgentRegistry) List() []*SubAgentInfo {
 	defer r.mu.RUnlock()
 	results := make([]*SubAgentInfo, 0, len(r.agents))
 	for _, info := range r.agents {
-		results = append(results, info)
+		snapshot := *info
+		results = append(results, &snapshot)
 	}
 	return results
 }
@@ -230,20 +248,28 @@ func SpawnSubAgent(agent common.Agent, llmOpts ...llm.Option) common.Tool {
 				}
 			}
 
-			// Update completed status after all events processed
-			if terminalSeen {
-				globalRegistry.Update(subID, func(r *SubAgentInfo) {
-					if r.Status == SubAgentStatusRunning {
-						r.Status = SubAgentStatusCompleted
-						r.Result = finalAnswer
-						r.Usage = usage
-						r.IterationsUsed = iterations
-						r.ToolCalls = toolCalls
-						now := time.Now()
-						r.EndTime = &now
-					}
-				})
-			}
+			// A canceled read or premature stream close may skip the terminal event.
+			globalRegistry.Update(subID, func(r *SubAgentInfo) {
+				if r.Status != SubAgentStatusRunning {
+					return
+				}
+				now := time.Now()
+				r.EndTime = &now
+				switch {
+				case terminalSeen:
+					r.Status = SubAgentStatusCompleted
+					r.Result = finalAnswer
+					r.Usage = usage
+					r.IterationsUsed = iterations
+					r.ToolCalls = toolCalls
+				case ctx.Err() != nil:
+					r.Status = SubAgentStatusCanceled
+					r.Error = ctx.Err().Error()
+				default:
+					r.Status = SubAgentStatusFailed
+					r.Error = "event stream closed without a terminal event"
+				}
+			})
 
 			logging.Infof("SubAgent %s finished with status: %s", subID, info.Status)
 		}()
@@ -256,6 +282,7 @@ func SpawnSubAgent(agent common.Agent, llmOpts ...llm.Option) common.Tool {
 		ToolDescription: `Spawns a subagent to execute a task in the background.
 This tool clones the current agent with its configuration and tools, assigns it a task,
 and runs it asynchronously. Returns a unique subagent ID that can be used to query the status later.
+Results expire one hour after the subagent finishes.
 
 Use this when you need to:
 - Delegate independent subtasks to run in parallel

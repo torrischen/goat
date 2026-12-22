@@ -35,6 +35,7 @@ type reactRun struct {
 	toolCalls    int
 	usage        *common.AgentUsage
 	settled      bool
+	finalAnswer  string
 }
 
 type preparedToolCall struct {
@@ -103,31 +104,11 @@ func (r *reactRun) writeFinal() error {
 		return operationError("generate final answer", err)
 	}
 	addRunUsage(r.usage, usage)
-	finalAnswer := assistantText(finalMessage)
-	if err := settleConversationFinal(
-		r.ctx,
-		r.agent.contextManager,
-		r.signature,
-		&r.messages,
-		finalMessage,
-	); err != nil {
-		return operationError("settle run", err)
-	}
-	r.settled = true
-
-	r.iterations++
-
-	r.agent.sendFinalAnswerWebhook(
-		r.ctx,
-		r.args.FinalAnswerWebhook,
-		r.agent.buildFinalAnswerWebhookPayload(r.signature, r.args, finalAnswer),
-	)
-
-	return nil
+	return r.completeAnswer(finalMessage)
 }
 
-func (r *reactRun) completeDirectAnswer(raw *message.Message) error {
-	finalAnswer := assistantText(raw)
+func (r *reactRun) completeAnswer(raw *message.Message) error {
+	r.finalAnswer = assistantText(raw)
 	if err := settleConversationFinal(
 		r.ctx,
 		r.agent.contextManager,
@@ -144,7 +125,7 @@ func (r *reactRun) completeDirectAnswer(raw *message.Message) error {
 	r.agent.sendFinalAnswerWebhook(
 		r.ctx,
 		r.args.FinalAnswerWebhook,
-		r.agent.buildFinalAnswerWebhookPayload(r.signature, r.args, finalAnswer),
+		r.agent.buildFinalAnswerWebhookPayload(r.signature, r.args, r.finalAnswer),
 	)
 
 	return nil
@@ -436,7 +417,7 @@ func (r *reactRun) runLoop() error {
 			continue
 		}
 
-		return r.completeDirectAnswer(raw)
+		return r.completeAnswer(raw)
 	}
 }
 
@@ -486,7 +467,7 @@ func (r *reactRun) finish(err error) {
 					Usage:          usage,
 					IterationsUsed: r.iterations,
 					ToolCallsUsed:  r.toolCalls,
-					FinalAnswer:    "", // Final answer already sent via ContentCompleted event
+					FinalAnswer:    r.finalAnswer,
 				})
 			})
 		}

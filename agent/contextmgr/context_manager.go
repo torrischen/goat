@@ -134,7 +134,7 @@ func (m *Manager) Load(ctx context.Context, uid common.ContextUID) ([]*message.M
 	if err != nil {
 		return nil, err
 	}
-	return m.loadMessages(ctx, uid, LaneCommitted, 1, head.CommittedSeq)
+	return m.loadMessages(ctx, head, LaneCommitted, 1, head.CommittedSeq)
 }
 
 // Append adds committed messages and reopens a previously completed context.
@@ -284,7 +284,7 @@ func (m *Manager) CommitTurn(ctx context.Context, uid common.ContextUID, turnMes
 			return nil, err
 		}
 
-		pendingMessages, err := m.loadMessages(ctx, uid, LanePending, head.PendingStart, head.PendingSeq)
+		pendingMessages, err := m.loadMessages(ctx, head, LanePending, head.PendingStart, head.PendingSeq)
 		if err != nil {
 			return nil, err
 		}
@@ -342,7 +342,7 @@ func (m *Manager) SettleRun(ctx context.Context, args *SettleRunArgs) error {
 			return nil
 		}
 
-		messages, err := m.loadMessages(ctx, uid, LaneCommitted, 1, head.CommittedSeq)
+		messages, err := m.loadMessages(ctx, head, LaneCommitted, 1, head.CommittedSeq)
 		if err != nil {
 			return err
 		}
@@ -415,7 +415,7 @@ func (m *Manager) Fork(ctx context.Context, from common.RunSignature) (common.Co
 		return "", ErrRunNotSettled
 	}
 
-	messages, err := m.loadMessages(ctx, from.ContextUID, LaneCommitted, 1, snapshot.CommittedSeq)
+	messages, err := m.loadMessages(ctx, source, LaneCommitted, 1, snapshot.CommittedSeq)
 	if err != nil {
 		return "", err
 	}
@@ -451,11 +451,22 @@ func (m *Manager) Delete(ctx context.Context, uid common.ContextUID) error {
 	return m.store.DeleteContext(ctx, uid)
 }
 
-func (m *Manager) loadMessages(ctx context.Context, uid common.ContextUID, lane Lane, fromSeq, toSeq uint64) ([]*message.Message, error) {
+// A generation-aware store can bind the range to the same snapshot as its watermarks.
+type snapshotReader interface {
+	ReadMessagesAtHead(context.Context, *Head, Lane, uint64, uint64) ([]MessageRow, error)
+}
+
+func (m *Manager) loadMessages(ctx context.Context, head *Head, lane Lane, fromSeq, toSeq uint64) ([]*message.Message, error) {
 	if fromSeq == 0 || toSeq < fromSeq || toSeq == 0 {
 		return []*message.Message{}, nil
 	}
-	rows, err := m.store.ReadMessages(ctx, uid, lane, fromSeq, toSeq)
+	var rows []MessageRow
+	var err error
+	if reader, ok := m.store.(snapshotReader); ok {
+		rows, err = reader.ReadMessagesAtHead(ctx, head, lane, fromSeq, toSeq)
+	} else {
+		rows, err = m.store.ReadMessages(ctx, head.UID, lane, fromSeq, toSeq)
+	}
 	if err != nil {
 		return nil, err
 	}

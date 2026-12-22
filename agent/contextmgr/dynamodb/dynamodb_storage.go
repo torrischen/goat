@@ -205,7 +205,8 @@ func NewDynamoDBContextManager(ctx context.Context, config Config) (*contextmgr.
 
 func (s *DynamoDBStore) LoadHead(ctx context.Context, uid common.ContextUID) (*contextmgr.Head, error) {
 	result, err := s.client.GetItem(ctx, &dynamodb.GetItemInput{
-		TableName: aws.String(s.tableName),
+		ConsistentRead: aws.Bool(true),
+		TableName:      aws.String(s.tableName),
 		Key: map[string]types.AttributeValue{
 			"pk": &types.AttributeValueMemberS{Value: headPK(uid)},
 			"sk": &types.AttributeValueMemberS{Value: "META"},
@@ -237,6 +238,10 @@ func (s *DynamoDBStore) CommitAppend(ctx context.Context, rows []contextmgr.Mess
 
 	// 1. Put or update head with version check
 	headItem := headToHeadItem(next)
+	if expectVersion == 0 {
+		// Never reuse a legacy committed range that may still be awaiting cleanup.
+		headItem.Generation = newGeneration()
+	}
 	headAttrs, err := attributevalue.MarshalMap(headItem)
 	if err != nil {
 		return fmt.Errorf("marshal head: %w", err)
@@ -255,12 +260,11 @@ func (s *DynamoDBStore) CommitAppend(ctx context.Context, rows []contextmgr.Mess
 		// Update existing context with version check
 		transactItems = append(transactItems, types.TransactWriteItem{
 			Put: &types.Put{
-				TableName:           aws.String(s.tableName),
-				Item:                headAttrs,
-				ConditionExpression: aws.String("version = :expected_version"),
-				ExpressionAttributeValues: map[string]types.AttributeValue{
-					":expected_version": &types.AttributeValueMemberN{Value: fmt.Sprintf("%d", expectVersion)},
-				},
+				TableName:                 aws.String(s.tableName),
+				Item:                      headAttrs,
+				ConditionExpression:       aws.String("#v = :v AND generation = :g"),
+				ExpressionAttributeNames:  map[string]string{"#v": "version"},
+				ExpressionAttributeValues: versionValues(expectVersion, next.Generation),
 			},
 		})
 	}
@@ -272,6 +276,7 @@ func (s *DynamoDBStore) CommitAppend(ctx context.Context, rows []contextmgr.Mess
 			return err
 		}
 
+		msgItem.SK = generationSK(headItem.Generation, row.Lane, row.Seq)
 		msgAttrs, err := attributevalue.MarshalMap(msgItem)
 		if err != nil {
 			return fmt.Errorf("marshal message: %w", err)
@@ -323,37 +328,64 @@ func (s *DynamoDBStore) ReadMessages(ctx context.Context, uid common.ContextUID,
 		return []contextmgr.MessageRow{}, nil
 	}
 
-	pk := messagePK(uid, lane)
-	fromSK := messageSK(fromSeq)
-	toSK := messageSK(toSeq)
+	if lane == contextmgr.LanePending {
+		return s.readRange(ctx, uid, lane, "", fromSeq, toSeq)
+	}
+	head, err := s.LoadHead(ctx, uid)
+	if errors.Is(err, contextmgr.ErrContextNotFound) {
+		return []contextmgr.MessageRow{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.ReadMessagesAtHead(ctx, head, lane, fromSeq, min(toSeq, head.CommittedSeq))
+}
 
-	result, err := s.client.Query(ctx, &dynamodb.QueryInput{
+// ReadMessagesAtHead pins every page to the generation that supplied the watermark.
+func (s *DynamoDBStore) ReadMessagesAtHead(ctx context.Context, head *contextmgr.Head, lane contextmgr.Lane, fromSeq, toSeq uint64) ([]contextmgr.MessageRow, error) {
+	rows, err := s.readRange(ctx, head.UID, lane, head.Generation, fromSeq, toSeq)
+	if err != nil || fromSeq == 0 || fromSeq > toSeq {
+		return rows, err
+	}
+	// A reader outliving the retirement grace period must never see a partial log.
+	if uint64(len(rows)) != toSeq-fromSeq+1 {
+		return nil, fmt.Errorf("%w: incomplete %s snapshot", contextmgr.ErrRevisionConflict, lane)
+	}
+	return rows, nil
+}
+
+func (s *DynamoDBStore) readRange(ctx context.Context, uid common.ContextUID, lane contextmgr.Lane, generation string, fromSeq, toSeq uint64) ([]contextmgr.MessageRow, error) {
+	if fromSeq == 0 || toSeq < fromSeq {
+		return []contextmgr.MessageRow{}, nil
+	}
+	pages := dynamodb.NewQueryPaginator(s.client, &dynamodb.QueryInput{
+		ConsistentRead:         aws.Bool(true),
 		TableName:              aws.String(s.tableName),
 		KeyConditionExpression: aws.String("pk = :pk AND sk BETWEEN :from_sk AND :to_sk"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":pk":      &types.AttributeValueMemberS{Value: pk},
-			":from_sk": &types.AttributeValueMemberS{Value: fromSK},
-			":to_sk":   &types.AttributeValueMemberS{Value: toSK},
+			":pk":      &types.AttributeValueMemberS{Value: messagePK(uid, lane)},
+			":from_sk": &types.AttributeValueMemberS{Value: generationSK(generation, lane, fromSeq)},
+			":to_sk":   &types.AttributeValueMemberS{Value: generationSK(generation, lane, toSeq)},
 		},
 	})
-	if err != nil {
-		return nil, fmt.Errorf("query messages: %w", err)
-	}
-
-	rows := make([]contextmgr.MessageRow, 0, len(result.Items))
-	for _, item := range result.Items {
-		var msgItem MessageItem
-		if err := attributevalue.UnmarshalMap(item, &msgItem); err != nil {
-			return nil, fmt.Errorf("unmarshal message: %w", err)
-		}
-
-		row, err := itemToMessageRow(&msgItem)
+	rows := []contextmgr.MessageRow{}
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("query messages: %w", err)
 		}
-		rows = append(rows, *row)
+		for _, item := range page.Items {
+			var msgItem MessageItem
+			if err := attributevalue.UnmarshalMap(item, &msgItem); err != nil {
+				return nil, fmt.Errorf("unmarshal message: %w", err)
+			}
+			row, err := itemToMessageRow(&msgItem)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, *row)
+		}
 	}
-
 	return rows, nil
 }
 
@@ -362,137 +394,50 @@ func (s *DynamoDBStore) ReplaceCommitted(ctx context.Context, uid common.Context
 		return errors.New("replacement head UID does not match context UID")
 	}
 
-	// DynamoDB transactions have a 100-item limit
-	// Strategy: Use batched non-transactional operations for messages, then update head with version check
-	// This trades full atomicity for the ability to handle large replacements
-
-	pk := messagePK(uid, contextmgr.LaneCommitted)
-
-	// 1. Query all existing committed messages with pagination
-	var allOldKeys []map[string]types.AttributeValue
-	var lastEvaluatedKey map[string]types.AttributeValue
-
-	for {
-		queryInput := &dynamodb.QueryInput{
-			TableName:              aws.String(s.tableName),
-			KeyConditionExpression: aws.String("pk = :pk"),
-			ExpressionAttributeValues: map[string]types.AttributeValue{
-				":pk": &types.AttributeValueMemberS{Value: pk},
-			},
-			ProjectionExpression: aws.String("pk, sk"),
-			Limit:                aws.Int32(100),
-		}
-		if lastEvaluatedKey != nil {
-			queryInput.ExclusiveStartKey = lastEvaluatedKey
-		}
-
-		queryResult, err := s.client.Query(ctx, queryInput)
-		if err != nil {
-			return fmt.Errorf("query existing messages: %w", err)
-		}
-
-		allOldKeys = append(allOldKeys, queryResult.Items...)
-
-		if queryResult.LastEvaluatedKey == nil {
-			break
-		}
-		lastEvaluatedKey = queryResult.LastEvaluatedKey
+	if uint64(len(rows)) != next.CommittedSeq {
+		return errors.New("replacement row count does not match committed watermark")
 	}
-
-	// 2. Delete old messages in batches of 25 (BatchWriteItem limit)
-	for i := 0; i < len(allOldKeys); i += 25 {
-		end := i + 25
-		if end > len(allOldKeys) {
-			end = len(allOldKeys)
-		}
-
-		batch := allOldKeys[i:end]
-		writeRequests := make([]types.WriteRequest, len(batch))
-		for j, key := range batch {
-			writeRequests[j] = types.WriteRequest{
-				DeleteRequest: &types.DeleteRequest{Key: key},
-			}
-		}
-
-		_, err := s.client.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
-			RequestItems: map[string][]types.WriteRequest{
-				s.tableName: writeRequests,
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("batch delete old messages: %w", err)
-		}
+	// Stage in a private sort-key range. The old head and pending lane remain
+	// untouched until every batch (including any unprocessed items) succeeds.
+	generation := newGeneration()
+	if err := s.stageRows(ctx, uid, generation, rows); err != nil {
+		s.retire(uid, generation)
+		return err
 	}
-
-	// 3. Insert new committed messages in batches of 25
-	for i := 0; i < len(rows); i += 25 {
-		end := i + 25
-		if end > len(rows) {
-			end = len(rows)
-		}
-
-		batch := rows[i:end]
-		writeRequests := make([]types.WriteRequest, len(batch))
-
-		for j, row := range batch {
-			msgItem, err := messageRowToItem(row)
-			if err != nil {
-				return err
-			}
-
-			msgAttrs, err := attributevalue.MarshalMap(msgItem)
-			if err != nil {
-				return fmt.Errorf("marshal message: %w", err)
-			}
-
-			writeRequests[j] = types.WriteRequest{
-				PutRequest: &types.PutRequest{Item: msgAttrs},
-			}
-		}
-
-		_, err := s.client.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
-			RequestItems: map[string][]types.WriteRequest{
-				s.tableName: writeRequests,
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("batch write new messages: %w", err)
-		}
-	}
-
-	// 4. Update head with version check (provides atomicity guarantee)
 	headItem := headToHeadItem(next)
+	headItem.Generation = generation
 	headAttrs, err := attributevalue.MarshalMap(headItem)
 	if err != nil {
+		s.retire(uid, generation)
 		return fmt.Errorf("marshal head: %w", err)
 	}
-
 	_, err = s.client.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName:           aws.String(s.tableName),
-		Item:                headAttrs,
-		ConditionExpression: aws.String("version = :expected_version"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":expected_version": &types.AttributeValueMemberN{Value: fmt.Sprintf("%d", expectVersion)},
-		},
+		TableName:                 aws.String(s.tableName),
+		Item:                      headAttrs,
+		ConditionExpression:       aws.String("#v = :v AND generation = :g"),
+		ExpressionAttributeNames:  map[string]string{"#v": "version"},
+		ExpressionAttributeValues: versionValues(expectVersion, next.Generation),
 	})
-
-	if err != nil {
-		var condCheckErr *types.ConditionalCheckFailedException
-		if errors.As(err, &condCheckErr) {
-			// Check if context exists
-			_, loadErr := s.LoadHead(ctx, uid)
-			if loadErr != nil {
-				if errors.Is(loadErr, contextmgr.ErrContextNotFound) {
-					return contextmgr.ErrContextNotFound
-				}
-				return loadErr
-			}
-			return contextmgr.ErrCASConflict
-		}
-		return fmt.Errorf("update head failed: %w", err)
+	if err == nil {
+		s.retire(uid, next.Generation)
+		return nil
 	}
-
-	return nil
+	// A timeout or an SDK retry can mask a successful publication. Never
+	// remove the staging range on an ambiguous failure.
+	var conflict *types.ConditionalCheckFailedException
+	if !errors.As(err, &conflict) {
+		return fmt.Errorf("publish replacement: %w", err)
+	}
+	current, err := s.LoadHead(ctx, uid)
+	if err != nil {
+		return err
+	}
+	if current.Generation == generation {
+		s.retire(uid, next.Generation)
+		return nil
+	}
+	s.retire(uid, generation)
+	return contextmgr.ErrCASConflict
 }
 
 func (s *DynamoDBStore) DeleteContext(ctx context.Context, uid common.ContextUID) error {
@@ -514,46 +459,8 @@ func (s *DynamoDBStore) DeleteContext(ctx context.Context, uid common.ContextUID
 
 	// 2. Delete all messages (both committed and pending lanes)
 	for _, lane := range []contextmgr.Lane{contextmgr.LaneCommitted, contextmgr.LanePending} {
-		pk := messagePK(uid, lane)
-
-		// Query messages
-		queryResult, err := s.client.Query(ctx, &dynamodb.QueryInput{
-			TableName:              aws.String(s.tableName),
-			KeyConditionExpression: aws.String("pk = :pk"),
-			ExpressionAttributeValues: map[string]types.AttributeValue{
-				":pk": &types.AttributeValueMemberS{Value: pk},
-			},
-			ProjectionExpression: aws.String("pk, sk"),
-		})
-		if err != nil {
-			return fmt.Errorf("query messages for deletion: %w", err)
-		}
-
-		// Delete in batches of 25 (BatchWriteItem limit)
-		for i := 0; i < len(queryResult.Items); i += 25 {
-			end := i + 25
-			if end > len(queryResult.Items) {
-				end = len(queryResult.Items)
-			}
-
-			batch := queryResult.Items[i:end]
-			writeRequests := make([]types.WriteRequest, len(batch))
-			for j, item := range batch {
-				writeRequests[j] = types.WriteRequest{
-					DeleteRequest: &types.DeleteRequest{
-						Key: item,
-					},
-				}
-			}
-
-			_, err := s.client.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
-				RequestItems: map[string][]types.WriteRequest{
-					s.tableName: writeRequests,
-				},
-			})
-			if err != nil {
-				return fmt.Errorf("batch delete messages: %w", err)
-			}
+		if err := s.deleteRange(ctx, messagePK(uid, lane), ""); err != nil {
+			return err
 		}
 	}
 
