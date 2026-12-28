@@ -73,11 +73,6 @@ func NewAgent(
 		a.contextManager = ram.NewRAMContextManager()
 	}
 
-	a.registerToolsLocked(common.ToolVisibilityAlways,
-		tools.GeneratePlan(),
-		tools.UpdatePlan(),
-	)
-
 	return a
 }
 
@@ -140,8 +135,10 @@ func (a *Agent) registerToolsLocked(visibility common.ToolVisibility, tool ...co
 
 		finalName := sanitized
 
-		// Reserve the run-local search tool name even before search is enabled.
-		if finalName == tools.InternalToolSearchTools || a.registry.Has(finalName) {
+		// Reserve run-local tool names even when their features are disabled.
+		if finalName == tools.InternalToolSearchTools ||
+			finalName == tools.InternalToolGeneratePlan ||
+			finalName == tools.InternalToolUpdatePlan || a.registry.Has(finalName) {
 			// Tool exists, find unique name
 			for i := 2; ; i++ {
 				candidate := fmt.Sprintf("%s_%d", sanitized, i)
@@ -159,6 +156,25 @@ func (a *Agent) registerToolsLocked(visibility common.ToolVisibility, tool ...co
 		wrapped := common.WrapToolName(t, finalName)
 		a.registry.Register(visibility, wrapped)
 	}
+}
+
+// toolsForRun snapshots registered tools and adds features enabled for this run.
+func (a *Agent) toolsForRun(args *common.AgentDoArgs) (*common.ToolRegistry, bool, bool) {
+	a.mu.RLock()
+	cfg, skillsEnabled := a.search, a.skillsEnabled
+	searchEnabled := cfg.enabled || args.EnableToolSearch
+	initial, deferred := a.registry.Partition(searchEnabled)
+	a.mu.RUnlock()
+
+	visible := common.NewToolRegistry()
+	visible.Add(initial...)
+	if args.EnablePlanning {
+		visible.Add(tools.GeneratePlan(), tools.UpdatePlan())
+	}
+	if searchEnabled {
+		cfg.addSearchTool(visible, deferred, args.ToolSearchLimit)
+	}
+	return visible, skillsEnabled, searchEnabled
 }
 
 func (a *Agent) AddTool(ctx context.Context, tool common.Tool) {
@@ -260,7 +276,7 @@ func (a *Agent) LoadRPCPluginTools(ctx context.Context, address ...string) ([]io
 	return resources, nil
 }
 
-// GetStableTools returns the unified registry, including tools deferred by search.
+// GetStableTools returns registered tools, including deferred tools but not run-local tools.
 func (a *Agent) GetStableTools() *common.ToolRegistry { return a.registry }
 
 func buildSystemPrompt(args *common.AgentDoArgs, skillsEnabled, toolSearchEnabled bool) string {

@@ -9,6 +9,8 @@ import (
 	"github.com/torrischen/goat/agent/tools"
 )
 
+const defaultToolSearchLimit = 10
+
 type toolSearchConfig struct {
 	enabled  bool
 	searcher common.ToolSearcher
@@ -34,7 +36,7 @@ func WithAlwaysVisibleTools(names ...string) ToolSearchOption {
 
 // EnableToolSearch configures discovery for subsequent runs.
 func (a *Agent) EnableToolSearch(opts ...ToolSearchOption) error {
-	cfg := toolSearchConfig{enabled: true, limit: 10}
+	cfg := toolSearchConfig{enabled: true, limit: defaultToolSearchLimit}
 	for _, opt := range opts {
 		if opt == nil {
 			return errors.New("nil tool search option")
@@ -50,61 +52,59 @@ func (a *Agent) EnableToolSearch(opts ...ToolSearchOption) error {
 	return nil
 }
 
-// Snapshot registration and feature flags together. Only the run's visible set grows.
-func (a *Agent) toolsForRun(args *common.AgentDoArgs) (*common.ToolRegistry, bool, bool) {
-	a.mu.RLock()
-	cfg, skills := a.search, a.skillsEnabled
-	enabled := cfg.enabled || args.EnableToolSearch
-	initial, deferred := a.registry.Partition(enabled)
-	a.mu.RUnlock()
+type runToolSearch struct {
+	searcher   common.ToolSearcher
+	candidates map[string]common.Tool
+	visible    *common.ToolRegistry
+}
 
-	visible := common.NewToolRegistry()
-	visible.Add(initial...)
-	if !args.EnablePlanning {
-		visible.Remove(tools.InternalToolGeneratePlan)
-		visible.Remove(tools.InternalToolUpdatePlan)
+func (cfg toolSearchConfig) addSearchTool(visible *common.ToolRegistry, deferred []common.Tool, limit int) {
+	if limit <= 0 {
+		limit = cfg.limit
 	}
-	if !enabled {
-		return visible, skills, false
-	}
-	if cfg.limit == 0 {
-		cfg.limit = 10
-	}
-	if args.ToolSearchLimit > 0 {
-		cfg.limit = args.ToolSearchLimit
+	if limit == 0 {
+		limit = defaultToolSearchLimit
 	}
 
-	byName := make(map[string]common.Tool, len(deferred))
+	search := runToolSearch{
+		searcher:   cfg.searcher,
+		candidates: make(map[string]common.Tool, len(deferred)),
+		visible:    visible,
+	}
 	for _, t := range deferred {
 		if slices.Contains(cfg.always, t.Name()) {
 			visible.Add(t)
 			continue
 		}
-		byName[t.Name()] = t
+		search.candidates[t.Name()] = t
 	}
-	if cfg.searcher == nil {
-		cfg.searcher = tools.NewKeywordSearcher(byName)
+	if search.searcher == nil {
+		search.searcher = tools.NewKeywordSearcher(search.candidates)
 	}
-	discover := func(ctx context.Context, query string, limit int) ([]common.Tool, error) {
-		matches, err := cfg.searcher.Search(ctx, query, limit)
-		if err != nil {
-			return nil, err
+	visible.Add(tools.SearchTools(search.searchAndExpose, limit))
+}
+
+// searchAndExpose makes ranked matches callable for the rest of this run.
+func (s *runToolSearch) searchAndExpose(ctx context.Context, query string, limit int) ([]common.Tool, error) {
+	matches, err := s.searcher.Search(ctx, query, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	// A custom index may return unknown names, duplicates or more than the limit.
+	seen := make(map[string]bool)
+	var found []common.Tool
+	for _, match := range matches {
+		t := s.candidates[match.Name]
+		if t == nil || seen[match.Name] {
+			continue
 		}
-		// Resolve only registered candidates, never arbitrary names returned by an index.
-		seen := make(map[string]bool)
-		var found []common.Tool
-		for _, match := range matches {
-			if t := byName[match.Name]; t != nil && !seen[match.Name] {
-				seen[match.Name] = true
-				found = append(found, t)
-				if len(found) == limit {
-					break
-				}
-			}
+		seen[match.Name] = true
+		found = append(found, t)
+		if len(found) == limit {
+			break
 		}
-		visible.Add(found...)
-		return found, nil
 	}
-	visible.Add(tools.SearchTools(discover, cfg.limit))
-	return visible, skills, true
+	s.visible.Add(found...)
+	return found, nil
 }

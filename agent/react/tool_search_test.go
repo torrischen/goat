@@ -11,6 +11,27 @@ import (
 
 func namedTool(name string) common.Tool { return &common.DefaultTool{ToolName: name} }
 
+func TestPlanningToolsAreRunLocal(t *testing.T) {
+	a := NewAgent(nil, 128, nil)
+	names := []string{tools.InternalToolGeneratePlan, tools.InternalToolUpdatePlan}
+	for _, name := range names {
+		a.AddTool(t.Context(), namedTool(name))
+		if !a.GetStableTools().Has(name + "_2") {
+			t.Fatalf("run-local name %q was not reserved", name)
+		}
+	}
+	for _, search := range []bool{false, true} {
+		for _, planning := range []bool{true, false} {
+			visible, _, _ := a.toolsForRun(&common.AgentDoArgs{EnablePlanning: planning, EnableToolSearch: search})
+			for _, name := range names {
+				if visible.Has(name) != planning || a.GetStableTools().Has(name) {
+					t.Errorf("unexpected visibility for %s (planning=%t, search=%t)", name, planning, search)
+				}
+			}
+		}
+	}
+}
+
 func TestToolSearchVisibility(t *testing.T) {
 	ctx := t.Context()
 	a := NewAgent(nil, 128, nil)
