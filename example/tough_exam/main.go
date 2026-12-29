@@ -40,6 +40,7 @@ import (
 	"github.com/torrischen/goat/agent/common"
 	"github.com/torrischen/goat/agent/contextmgr/ram"
 	"github.com/torrischen/goat/agent/react"
+	"github.com/torrischen/goat/agent/skill"
 	"github.com/torrischen/goat/agent/tools"
 	"github.com/torrischen/goat/llm"
 	openaiprovider "github.com/torrischen/goat/llm/provider/openai"
@@ -227,13 +228,13 @@ description: Triage a production incident by ID. Use when the user reports an ou
 Follow every step in order. Do not skip steps.
 
 1. Call ` + "`fetch_incident`" + ` with the incident ID from the user request.
-2. Read ` + "`incident-triage/references/severity.md`" + ` with the
+2. Read ` + "`references/severity.md`" + ` with the
    ` + "`read_specified_file_in_skill`" + ` tool and apply the severity rules there.
    Do not guess the severity from memory.
 3. Call ` + "`severity_matrix`" + ` to confirm the response target for the severity
    you derived.
 4. Call ` + "`service_owners`" + ` for the affected service to find the owning team.
-5. Read ` + "`incident-triage/references/template.md`" + ` and format the final
+5. Read ` + "`references/template.md`" + ` and format the final
    answer exactly with that template.
 
 ## Output contract
@@ -274,7 +275,7 @@ description: Write user-facing release notes from a commit log. Use when the use
 # Release Notes
 
 1. Call ` + "`commit_log`" + ` for the requested version.
-2. Read ` + "`release-notes/references/style.md`" + ` with
+2. Read ` + "`references/style.md`" + ` with
    ` + "`read_specified_file_in_skill`" + ` and follow the style guide strictly.
 3. Group entries under ` + "`Added`" + `, ` + "`Fixed`" + `, and ` + "`Changed`" + `.
    Omit an empty group. Ignore commits marked internal.
@@ -465,8 +466,8 @@ func doRun(
 	env *testEnv,
 	args *common.AgentDoArgs,
 ) (*runResult, error) {
-	if args.SkillsDir == "" {
-		args.SkillsDir = env.skillsDir
+	if args.SkillProvider == nil {
+		args.SkillProvider = skill.NewDirectoryProvider(env.skillsDir)
 	}
 	if args.MaxStep == 0 {
 		args.MaxStep = 14
@@ -630,7 +631,7 @@ func scenarios() []scenario {
 		},
 		{
 			name:        "per-run-empty-skills-dir",
-			description: "same agent, different SkillsDir with no skills; discovery must report none and the agent must answer anyway",
+			description: "same agent, different provider with no skills; discovery must report none and the agent must answer anyway",
 			run:         runEmptySkillsDir,
 		},
 		{
@@ -785,9 +786,9 @@ func runSandbox(ctx context.Context, env *testEnv, c *checker) error {
 
 func runEmptySkillsDir(ctx context.Context, env *testEnv, c *checker) error {
 	res, err := doRun(ctx, env, &common.AgentDoArgs{
-		UserInput: common.AgentUserInput{Text: "Triage INC-4907 and tell me the severity."},
-		SkillsDir: env.emptyDir,
-		MaxStep:   8,
+		UserInput:     common.AgentUserInput{Text: "Triage INC-4907 and tell me the severity."},
+		SkillProvider: skill.NewDirectoryProvider(env.emptyDir),
+		MaxStep:       8,
 	})
 	if err != nil {
 		return err

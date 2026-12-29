@@ -181,7 +181,7 @@ agent:
 
 `agent.enable_planning` is only valid for `react`: it adds planning tools inside a ReAct run. A `plan_execute` Agent uses orchestration-level planning instead. During execution, the TUI displays the generated plan, revisions, active steps, step results, tool calls, and final answer.
 
-Source and output paths are relative to the configuration file. A non-empty `agent.skills_dir` enables skill tools and is passed to every `Agent.Do` run through `AgentDoArgs.SkillsDir`; relative skill paths are resolved from the generated executable's working directory. Skill files are runtime inputs and are not embedded in the executable. Go plugin builds are native-only because Go shared-library plugins cannot be reliably cross-compiled. A configuration containing only gRPC and MCP providers does not build or embed any `.so` files.
+Source and output paths are relative to the configuration file. A non-empty `agent.skills_dir` enables skill tools and creates a directory provider for every `Agent.Do` run through `AgentDoArgs.SkillProvider`; relative skill paths are resolved from the generated executable's working directory. Skill files are runtime inputs and are not embedded in the executable. Go plugin builds are native-only because Go shared-library plugins cannot be reliably cross-compiled. A configuration containing only gRPC and MCP providers does not build or embed any `.so` files.
 
 At startup, providers are loaded in this order: local Go plugins, gRPC services, then MCP servers. Startup fails if a configured remote provider cannot initialize or list its tools. MCP clients and stdio subprocesses are closed when the TUI exits.
 

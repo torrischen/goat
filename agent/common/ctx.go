@@ -19,6 +19,8 @@ func (admk AgentDoMetaKey) String() string {
 
 type AgentContext struct {
 	context.Context
+	// SkillProvider is scoped to the run and kept out of serializable tool metadata.
+	SkillProvider   SkillProvider
 	meta            *util.SafeMap[AgentDoMetaKey, any]
 	interruptSignal atomic.Int32
 }

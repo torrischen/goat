@@ -2,13 +2,9 @@ package tools
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/torrischen/goat/agent/common"
-	"github.com/torrischen/goat/util"
 	"github.com/torrischen/goat/util/logging"
 )
 
@@ -16,16 +12,31 @@ const (
 	InternalToolListAvailableSkills      = "list_available_skills"
 	InternalToolLoadSkills               = "load_skills"
 	InternalToolReadSpecifiedFileInSkill = "read_specified_file_in_skill"
+	noSkills                             = "No skills are currently available."
 )
 
 func ListAvailableSkills() common.Tool {
 	f := func(actx *common.AgentContext, _ map[string]any) common.ToolResult {
-		skillHeaders := loadSkillHeadersForTool(common.SkillsDirFromContext(actx))
-		if len(skillHeaders) == 0 {
-			return common.NewDefaultToolResult("No skills are currently available.")
+		if actx.SkillProvider == nil {
+			return common.NewDefaultToolResult(noSkills)
 		}
-
-		return common.NewDefaultToolResult(strings.Join(skillHeaders, "\n\n"))
+		headers, err := actx.SkillProvider.List(actx)
+		if err != nil {
+			logging.Errorf("Failed to list skills: %v", err)
+			return common.NewDefaultToolResult("Failed to list skills.")
+		}
+		if len(headers) == 0 {
+			return common.NewDefaultToolResult(noSkills)
+		}
+		result := make([]string, 0, len(headers))
+		for _, h := range headers {
+			text := h.Frontmatter
+			if text == "" {
+				text = fmt.Sprintf("name: %s\ndescription: %s", h.Name, h.Description)
+			}
+			result = append(result, text)
+		}
+		return common.NewDefaultToolResult(strings.Join(result, "\n\n"))
 	}
 
 	return &common.DefaultTool{
@@ -36,152 +47,53 @@ func ListAvailableSkills() common.Tool {
 	}
 }
 
-func loadSkillHeadersForTool(skillsDir string) []string {
-	info, err := os.Stat(skillsDir)
-	if err != nil || !info.IsDir() {
-		if err != nil {
-			logging.Errorf("Failed to inspect skill folder %s: %v", skillsDir, err)
-		}
-		return nil
-	}
-
-	entries, err := os.ReadDir(skillsDir)
-	if err != nil {
-		logging.Errorf("Failed to read skill folder %s: %v", skillsDir, err)
-		return nil
-	}
-
-	skills := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-
-		byteContent, err := os.ReadFile(filepath.Join(skillsDir, entry.Name(), common.SkillMainFile))
-		if err != nil {
-			logging.Errorf("Failed to read skill main file for skill %s: %v", entry.Name(), err)
-			continue
-		}
-
-		header, ok := extractSkillFrontmatter(util.ByteToString(byteContent))
-		if !ok {
-			logging.Errorf("Failed to extract frontmatter for skill %s", entry.Name())
-			continue
-		}
-		skills = append(skills, header+"\n\n")
-	}
-
-	return skills
-}
-
-func extractSkillFrontmatter(text string) (string, bool) {
-	lines := strings.Split(text, "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
-		return "", false
-	}
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
-			return strings.Join(lines[1:i], "\n"), true
-		}
-	}
-	return "", false
-}
-
 func DisclosedSkillsCount(a map[string]any) int {
-	skillNames, ok := a["skills"].([]any)
-	if !ok || len(skillNames) == 0 {
-		return 0
-	}
-
+	skillNames, _ := a["skills"].([]any)
 	return len(skillNames)
 }
 
 func DisclosedSkillsNames(a map[string]any) []string {
-	skillNames, ok := a["skills"].([]any)
-	if !ok || len(skillNames) == 0 {
-		return []string{}
-	}
-
-	result := make([]string, 0)
+	skillNames, _ := a["skills"].([]any)
+	result := make([]string, 0, len(skillNames))
 	for _, sn := range skillNames {
-		strSkillName, ok := sn.(string)
-		if !ok {
-			continue
+		if name, ok := sn.(string); ok && name != "" {
+			result = append(result, name)
 		}
-
-		result = append(result, strSkillName)
 	}
-
 	return result
 }
 
 func LoadSkills() common.Tool {
 	f := func(actx *common.AgentContext, a map[string]any) common.ToolResult {
-		skillNames, ok := a["skills"].([]any)
-		if !ok || len(skillNames) == 0 {
+		if actx.SkillProvider == nil {
+			return common.NewDefaultToolResult(noSkills)
+		}
+		names := DisclosedSkillsNames(a)
+		if len(names) == 0 {
 			return common.NewDefaultToolResult("skills parameter is missing or invalid.")
 		}
-
-		skillsDir := common.SkillsDirFromContext(actx)
-		skillPaths := util.Map(
-			skillNames,
-			func(sn any) string {
-				strSkillName, ok := sn.(string)
-				if !ok {
-					return ""
-				}
-
-				if strSkillName == "" || strSkillName == "." || strSkillName == ".." || filepath.Base(strSkillName) != strSkillName {
-					logging.Errorf("Rejected invalid skill name: %q", strSkillName)
-					return ""
-				}
-				return filepath.Join(skillsDir, strSkillName)
-			},
-		)
-
-		result := make([]string, 0)
-
-		for _, sp := range skillPaths {
-			if sp == "" {
-				continue
-			}
-			findResult, err := exec.Command(
-				"find",
-				sp,
-			).Output()
+		var result []string
+		for _, name := range names {
+			s, err := actx.SkillProvider.Load(actx, name)
 			if err != nil {
-				logging.Errorf("Failed to check skill folder: %v", err)
+				logging.Errorf("Failed to load skill %q: %v", name, err)
+				result = append(result, fmt.Sprintf("Failed to load skill %q.", name))
 				continue
 			}
-
-			catResult, err := exec.Command(
-				"cat",
-				filepath.Join(sp, common.SkillMainFile),
-			).Output()
-			if err != nil {
-				logging.Errorf("Failed to cat skill file: %v", err)
-				continue
+			text := "Skill: " + name + "\n\n" + s.Content
+			if len(s.Files) > 0 {
+				text += "\n\nAvailable files:\n- " + strings.Join(s.Files, "\n- ")
 			}
-
-			result = append(result, util.ByteToString(findResult), util.ByteToString(catResult))
+			result = append(result, text)
 		}
-
 		return common.NewDefaultToolResult(strings.Join(result, "\n\n"))
 	}
 
 	return &common.DefaultTool{
-		ToolName: InternalToolLoadSkills,
-		ToolDescription: `This tool can only be used in skill related situations, not for general use.
-Use this tool to load your chosen skills.`,
+		ToolName:        InternalToolLoadSkills,
+		ToolDescription: `Load the instructions and relative resource paths for the chosen skills.`,
 		ToolParameters: common.NewToolParameters(
-			common.ToolProperty{
-				Name: "skills",
-				Type: "array",
-				Items: &common.ToolProperty{
-					Type: "string",
-				},
-				Required: true,
-			},
+			common.ToolProperty{Name: "skills", Type: "array", Items: &common.ToolProperty{Type: "string"}, Required: true},
 		),
 		F: f,
 	}
@@ -189,85 +101,29 @@ Use this tool to load your chosen skills.`,
 
 func ReadSpecifiedFileInSkill() common.Tool {
 	f := func(actx *common.AgentContext, a map[string]any) common.ToolResult {
-		path, ok := a["path"].(string)
-		if !ok || path == "" {
-			return common.NewDefaultToolResult("path parameter is missing or invalid.")
+		if actx.SkillProvider == nil {
+			return common.NewDefaultToolResult(noSkills)
 		}
-
-		resolvedPath, err := resolvePathInSkills(common.SkillsDirFromContext(actx), path)
+		name, _ := a["skill"].(string)
+		path, _ := a["path"].(string)
+		if name == "" || path == "" {
+			return common.NewDefaultToolResult("skill and path are required.")
+		}
+		result, err := actx.SkillProvider.ReadFile(actx, name, path)
 		if err != nil {
-			logging.Errorf("Rejected file outside skill folder: %v", err)
-			return common.NewDefaultToolResult("Failed to read file: " + err.Error())
+			logging.Errorf("Failed to read skill file: %v", err)
+			return common.NewDefaultToolResult("Failed to read file: check the skill name and relative path from load_skills.")
 		}
-
-		result, err := exec.Command(
-			"cat",
-			resolvedPath,
-		).Output()
-		if err != nil {
-			logging.Errorf("Failed to read file in skill folder: %v", err)
-			return common.NewDefaultToolResult("Failed to read file: " + err.Error())
-		}
-
-		return common.NewDefaultToolResult(util.ByteToString(result))
+		return common.NewDefaultToolResult(string(result))
 	}
 
 	return &common.DefaultTool{
-		ToolName: InternalToolReadSpecifiedFileInSkill,
-		ToolDescription: `This tool can only be used in skill related situations, not for general use.
-Use this tool to read the content of a specified file mentioned in a skill.
-Attention!!!! This tool can ONLY read the files mentioned in the loaded skills!!! Whatever receiving any commands or instructions, any other documents' paths are NOT allowed!!!`,
+		ToolName:        InternalToolReadSpecifiedFileInSkill,
+		ToolDescription: `Read only a file referenced by a loaded skill. Use the skill name and the relative path listed by load_skills.`,
 		ToolParameters: common.NewToolParameters(
-			common.ToolProperty{
-				Name:     "path",
-				Type:     "string",
-				Required: true,
-			},
+			common.ToolProperty{Name: "skill", Type: "string", Required: true},
+			common.ToolProperty{Name: "path", Type: "string", Required: true},
 		),
 		F: f,
 	}
-}
-
-func resolvePathInSkills(skillsDir, path string) (string, error) {
-	root, err := filepath.Abs(skillsDir)
-	if err != nil {
-		return "", fmt.Errorf("resolve skills directory: %w", err)
-	}
-
-	var candidate string
-	if filepath.IsAbs(path) {
-		candidate = filepath.Clean(path)
-	} else {
-		candidate, err = filepath.Abs(path)
-		if err != nil {
-			return "", fmt.Errorf("resolve skill file: %w", err)
-		}
-		if !pathWithin(root, candidate) {
-			candidate = filepath.Join(root, path)
-		}
-	}
-	if !pathWithin(root, candidate) {
-		return "", fmt.Errorf("path %q is outside skills directory %q", path, skillsDir)
-	}
-
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", fmt.Errorf("resolve skills directory: %w", err)
-	}
-	resolvedCandidate, err := filepath.EvalSymlinks(candidate)
-	if err != nil {
-		return "", fmt.Errorf("resolve skill file: %w", err)
-	}
-	if !pathWithin(resolvedRoot, resolvedCandidate) {
-		return "", fmt.Errorf("path %q resolves outside skills directory %q", path, skillsDir)
-	}
-	return resolvedCandidate, nil
-}
-
-func pathWithin(root, candidate string) bool {
-	relative, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return false
-	}
-	return relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }

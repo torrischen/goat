@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"strings"
 	"sync"
 	"time"
 
@@ -548,11 +547,7 @@ func (a *Agent) Do(
 	for k, v := range args.ContextMeta {
 		actx.SetMeta(k, v)
 	}
-	args.SkillsDir = strings.TrimSpace(args.SkillsDir)
-	if args.SkillsDir == "" {
-		args.SkillsDir = common.SkillDefaultFolder
-	}
-	actx.SetMeta(common.InternalToolSkillsDirMetaKey, args.SkillsDir)
+	actx.SkillProvider = args.SkillProvider
 
 	if args.MaxStep <= 0 {
 		args.MaxStep = 8

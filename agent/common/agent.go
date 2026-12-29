@@ -39,10 +39,8 @@ type AgentDoArgs struct {
 	ContextMeta map[AgentDoMetaKey]any
 	// the max step to run the agent
 	MaxStep int
-	// SkillsDir is the root directory used to discover and read skills for this
-	// run. An empty value uses SkillDefaultFolder. The resolved value is exposed
-	// to tools through AgentContext metadata.
-	SkillsDir string
+	// SkillProvider supplies skills for this run and its subagents. Nil exposes no skills.
+	SkillProvider SkillProvider
 	// SkillUsageInstruction is the instruction to guide the agent on how to use skills.
 	SkillUsageInstruction string
 	// PlanUsageInstruction guides the React agent on when to create a plan and how granular the plan should be.

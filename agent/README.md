@@ -14,7 +14,7 @@ The `react` implementation lets the model decide whether and how to call tools. 
 - **Conversation branching** with immutable terminal run snapshots and independent conversation branches through `Agent.Fork`.
 - **Context compression** with precise, aggressive, and selective-discard strategies.
 - **Task planning** with plan creation, updates, and parallel execution of multiple tools.
-- **Skills system** with per-run skill loading from a configurable directory, propagated to tools through `AgentContext` metadata.
+- **Skills system** with a per-run provider shared by tools and subagents.
 - **Dynamic tool discovery** with searchable tool registries that allow agents to discover and use specialized tools on-demand.
 - **Unified tool registry** with optional per-run discovery for local, MCP, and plugin tools.
 - **Plugin ecosystem** supporting MCP tools, Go shared-library plugins, and gRPC tool plugins.
@@ -260,7 +260,7 @@ The main fields in `common.AgentDoArgs` are:
 | `EnablePlanning` | Exposes the built-in plan creation and update tools to the model. |
 | `PlanUsageInstruction` | Tells the model when and how to create plans while planning is enabled. |
 | `ToolExecutionOptions` | Controls parallel tool execution and maximum concurrency. |
-| `SkillsDir` | Skill root for this run. Empty uses `skills`; the resolved path is available through `AgentContext` metadata. |
+| `SkillProvider` | Skills accessible to this run and its subagents. Nil exposes no skills. |
 | `SkillUsageInstruction` | Tells the model when and how to use skills. |
 | `EnableToolSearch` | Enables discovery for this run only. Agent-level `EnableToolSearch()` applies to all runs. |
 | `ToolSearchLimit` | Maximum number of tools to return from a search query (default: 10). |
@@ -389,7 +389,7 @@ When `MaxConcurrency` is not set, parallel mode defaults to a maximum concurrenc
 
 ## Skills
 
-Skills are loaded from `skills/` in the current working directory by default. The root can be changed independently for every `Do` call. Each skill is a subdirectory containing a `SKILL.md` file:
+Choose a `common.SkillProvider` for each `Do` call. The directory provider (`github.com/torrischen/goat/agent/skill`) reads one skill per subdirectory:
 
 ```text
 skills/
@@ -398,24 +398,22 @@ skills/
     └── references/
 ```
 
-`SKILL.md` must begin with a frontmatter block enclosed by `---` delimiters. Enable skill tools once after creating the agent, then select the directory on each run:
+`SKILL.md` must begin with YAML frontmatter enclosed by `---` delimiters. Include a `description` for discovery. The directory name identifies the skill; if `name` is present it must match. Enable skill tools once, then pass a provider for the current user on each run:
 
 ```go
 agent.EnableSkills()
 
 _, events, err := agent.Do(ctx, &common.AgentDoArgs{
 	UserInput: common.AgentUserInput{Text: "Review this change."},
-	SkillsDir: "./project-skills",
+	SkillProvider: skill.NewDirectoryProvider("./skills"),
 })
 ```
 
-An empty `SkillsDir` uses `common.SkillDefaultFolder` (`skills`). Skill descriptions are discovered dynamically by the `list_available_skills` tool instead of being embedded in the system prompt. The resolved directory is stored under `common.InternalToolSkillsDirMetaKey` in the run's `AgentContext`; `list_available_skills`, `load_skills`, `read_specified_file_in_skill`, and custom tools therefore use the same per-run root:
+Without a provider, no directory is scanned. Custom tools can use `agentContext.SkillProvider`. Providers must support concurrent calls and enforce access in each method:
 
-```go
-skillsDir := common.SkillsDirFromContext(agentContext)
-```
-
-The model reads full skill files on demand instead of placing all skill content in context up front.
+- `List` supplies discovery metadata to `list_available_skills`.
+- `Load` supplies full instructions and relative resource paths to `load_skills`.
+- `ReadFile` supplies a resource to `read_specified_file_in_skill`, e.g. `{"skill":"code-review","path":"references/guide.md"}`.
 
 ## MCP and tool plugins
 

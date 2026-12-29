@@ -154,10 +154,7 @@ func SpawnSubAgent(agent common.Agent, llmOpts ...llm.Option) common.Tool {
 		// Clone context metadata from parent if available
 		if actx != nil {
 			doArgs.ContextMeta = actx.GetAllMeta()
-			// Copy skills directory
-			if skillsDir := common.SkillsDirFromContext(actx); skillsDir != "" {
-				doArgs.SkillsDir = skillsDir
-			}
+			doArgs.SkillProvider = actx.SkillProvider
 		}
 
 		// Start the subagent in background

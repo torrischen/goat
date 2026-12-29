@@ -120,7 +120,7 @@ func buildReactPrompt(planMode bool, skillsEnabled bool, skillUsageInstruction, 
 				"Call 'list_available_skills' when: starting a new type of task, unsure what skills exist, or user explicitly asks about skills.",
 				"Call 'load_skills' when: you need the detailed instructions for a skill, or starting to work on a task that matches a skill's description.",
 				"Do NOT call these tools at the start of every turn - only when you actually need skill information.",
-				"The 'load_skills' tool lists file paths from the current run's skills directory. Pass one of those paths to the 'read_specified_file_in_skill' tool to read a file inside a skill.",
+				"The 'load_skills' tool lists relative file paths for each skill. Pass the skill name as 'skill' and one of its relative paths as 'path' to 'read_specified_file_in_skill'.",
 			).
 			ListSection(
 				"Skill Continuation Across Turns",

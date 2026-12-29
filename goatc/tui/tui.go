@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/torrischen/goat/agent/common"
+	"github.com/torrischen/goat/agent/skill"
 	"github.com/torrischen/goat/goatc/config"
 	"github.com/torrischen/goat/streaming"
 )
@@ -253,8 +254,10 @@ func (m *model) startRun(runCtx context.Context, cancel context.CancelFunc, text
 			UserInput:           common.AgentUserInput{Text: text},
 			EnablePlanning:      m.config.Agent.EnablePlanning,
 			Compress:            m.config.Agent.Compress,
-			SkillsDir:           m.config.Agent.SkillsDir,
 			SpecialRequirements: m.config.Agent.SpecialRequirements,
+		}
+		if dir := m.config.Agent.SkillsDir; dir != "" {
+			args.SkillProvider = skill.NewDirectoryProvider(dir)
 		}
 		if m.config.Agent.Type == config.AgentTypeReact {
 			args.MaxStep = m.config.Agent.MaxSteps
